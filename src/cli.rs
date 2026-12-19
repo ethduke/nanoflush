@@ -12,7 +12,7 @@ use crate::{
     agent::resolve_nanocode_binary,
     cost::NanoUsd,
     error::{Error, Result},
-    eval::{evaluate_clean, run_worker_eval, run_worker_eval_via_ipc},
+    eval::{EvalMeter, evaluate_clean, run_worker_eval, run_worker_eval_via_ipc},
     plan::{Direction, Plan, SwarmMode, TargetChoice, format_score},
     referee::{DEFAULT_REFEREE_THINKING, DEFAULT_REFEREE_WALL_INTERVAL_SECS},
     runner::{
@@ -92,6 +92,8 @@ options:
       --evals-per-leg N            [nanoflush] fixed leg budget: a leg ends once the worker has used N evaluations (implies --no-referee;
                                    a worker that wraps up early is resumed until the budget is used up)
       --leg-minutes M              [nanoflush] fixed leg budget: a leg ends after M minutes of wall-clock (implies --no-referee; same resume rule)
+      --eval-budget N              [nanoflush] stop launching legs and refuse worker evaluations once the run has made N evaluations
+                                   (worker reads, verification and paired-gate reads all count; persisted in state.json)
       --no-hint                    [nanoflush] never give a leg a numeric stretch target (skips the stretch-hint model call)
       --paired-reads K             [nanoflush] promotion gate: before a candidate replaces the global or island best, evaluate
                                    parent and candidate back to back K times in fresh trees (default: off = single-eval greedy)
@@ -384,6 +386,7 @@ const fn common_allowed_flags() -> &'static [&'static str] {
         "promote-bar",
         "evals-per-leg",
         "leg-minutes",
+        "eval-budget",
     ]
 }
 
@@ -643,6 +646,11 @@ fn execute_legs(
         }
         leg_timeout_secs = minutes_to_whole_secs(minutes);
     }
+    let eval_budget = parsed.parse_opt_u64("eval-budget")?;
+    if eval_budget == Some(0) {
+        return Err(Error::Usage("--eval-budget must be at least 1".to_owned()));
+    }
+    let eval_meter = std::sync::Arc::new(EvalMeter::new(eval_budget, state.evals_used));
     let paired_gate = parse_paired_gate(parsed)?;
     if parsed.flag("no-hint") && parsed.flag("hint-first-leg") {
         return Err(Error::Usage(
@@ -681,6 +689,7 @@ fn execute_legs(
             paired_gate,
             no_hint: parsed.flag("no-hint"),
             leg_budget,
+            eval_meter,
         },
         plan,
         state,
@@ -830,6 +839,7 @@ fn cmd_status(parsed: &ParsedArgs, out: &mut dyn Write) -> Result<()> {
         "leg_safety_budget_usd": plan.leg_budget_usd,
         "total_budget_usd": plan.total_budget_usd,
         "total_spent_usd": state.total_spent_usd,
+        "evals_used": state.evals_used,
         "islands": state.islands,
         "completed_legs": state.completed_legs,
     });

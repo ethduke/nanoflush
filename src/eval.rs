@@ -151,6 +151,8 @@ pub(crate) struct PairedEvalRequest<'a> {
 pub(crate) struct PairedOutcome {
     pub(crate) pairs: Vec<PairedRead>,
     pub(crate) reads_requested: u32,
+    /// Evaluator invocations actually made (a failed read still counts).
+    pub(crate) evals_run: u64,
     pub(crate) error: Option<String>,
 }
 
@@ -171,7 +173,9 @@ impl PairedOutcome {
 /// evaluator does not favour either side. Stops at the first failed evaluation.
 pub(crate) fn evaluate_paired(req: &PairedEvalRequest<'_>) -> PairedOutcome {
     assert!(req.reads >= 1);
+    let evals_run = std::cell::Cell::new(0_u64);
     let read = |source: &Path| {
+        evals_run.set(evals_run.get() + 1);
         evaluate_clean(
             req.base_snapshot,
             source,
@@ -211,6 +215,7 @@ pub(crate) fn evaluate_paired(req: &PairedEvalRequest<'_>) -> PairedOutcome {
     PairedOutcome {
         pairs,
         reads_requested: req.reads,
+        evals_run: evals_run.get(),
         error,
     }
 }
@@ -559,21 +564,120 @@ fn execute_worker_eval_against_dirs(
 
 pub(crate) const EVAL_STOP_NONE: u8 = 0;
 pub(crate) const EVAL_STOP_LEG: u8 = 1;
+pub(crate) const EVAL_STOP_RUN: u8 = 2;
+
+/// Run-wide count of evaluator invocations, with the optional `--eval-budget` cap.
+///
+/// Every evaluation made while legs run is counted: worker reads, harvest and in-flight
+/// verification, paired-gate reads and `--seed-dir` verification. Each leg holds a small
+/// reservation for the host-side reads it will need at its end, so workers cannot spend the
+/// evaluations that verify and gate their own result.
+#[derive(Debug)]
+pub(crate) struct EvalMeter {
+    cap: Option<u64>,
+    inner: Mutex<EvalMeterInner>,
+}
+
+#[derive(Debug)]
+struct EvalMeterInner {
+    used: u64,
+    reserved: u64,
+}
+
+impl EvalMeter {
+    pub(crate) const fn new(cap: Option<u64>, already_used: u64) -> Self {
+        Self {
+            cap,
+            inner: Mutex::new(EvalMeterInner {
+                used: already_used,
+                reserved: 0,
+            }),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, EvalMeterInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) const fn cap(&self) -> Option<u64> {
+        self.cap
+    }
+
+    pub(crate) fn used(&self) -> u64 {
+        self.lock().used
+    }
+
+    /// Takes `count` evaluations from the unreserved part of the budget.
+    pub(crate) fn take_free(&self, count: u64) -> bool {
+        let mut inner = self.lock();
+        let fits = self.cap.is_none_or(|cap| {
+            inner
+                .used
+                .saturating_add(inner.reserved)
+                .saturating_add(count)
+                <= cap
+        });
+        if fits {
+            inner.used = inner.used.saturating_add(count);
+        }
+        fits
+    }
+
+    /// Sets `count` evaluations aside, provided `min_free` more would still be available.
+    pub(crate) fn reserve(&self, count: u64, min_free: u64) -> bool {
+        let mut inner = self.lock();
+        let fits = self.cap.is_none_or(|cap| {
+            inner
+                .used
+                .saturating_add(inner.reserved)
+                .saturating_add(count)
+                .saturating_add(min_free)
+                <= cap
+        });
+        if fits {
+            inner.reserved = inner.reserved.saturating_add(count);
+        }
+        fits
+    }
+
+    /// Spends `count` evaluations out of a reservation made with [`Self::reserve`].
+    pub(crate) fn take_reserved(&self, count: u64) {
+        let mut inner = self.lock();
+        inner.reserved = inner.reserved.saturating_sub(count);
+        inner.used = inner.used.saturating_add(count);
+    }
+
+    /// Returns the unspent part of a reservation to the budget.
+    pub(crate) fn release(&self, count: u64) {
+        let mut inner = self.lock();
+        inner.reserved = inner.reserved.saturating_sub(count);
+    }
+
+    /// Gives back evaluations that were taken but never run.
+    pub(crate) fn refund(&self, count: u64) {
+        let mut inner = self.lock();
+        inner.used = inner.used.saturating_sub(count);
+    }
+}
 
 /// Per-leg accounting of worker-initiated evaluations (`--evals-per-leg`). Shared between the
 /// leg's eval server, which admits or refuses each request, and the runner, which ends the leg
 /// once `stop_code` is set.
 pub(crate) struct LegEvalControl {
     per_leg_cap: Option<u64>,
+    meter: Arc<EvalMeter>,
     started: AtomicU64,
     finished: AtomicU64,
     stop: AtomicU8,
 }
 
 impl LegEvalControl {
-    pub(crate) const fn new(per_leg_cap: Option<u64>) -> Self {
+    pub(crate) const fn new(per_leg_cap: Option<u64>, meter: Arc<EvalMeter>) -> Self {
         Self {
             per_leg_cap,
+            meter,
             started: AtomicU64::new(0),
             finished: AtomicU64::new(0),
             stop: AtomicU8::new(EVAL_STOP_NONE),
@@ -590,6 +694,10 @@ impl LegEvalControl {
             return Err(format!(
                 "this session's evaluation budget is used up ({cap} of {cap}); the session is ending"
             ));
+        }
+        if !self.meter.take_free(1) {
+            self.request_stop(EVAL_STOP_RUN);
+            return Err("the run's evaluation budget is used up; the session is ending".to_owned());
         }
         self.started.store(started + 1, Ordering::Release);
         Ok(())

@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     collections::HashSet,
     fs::{self, OpenOptions},
     io::Write,
@@ -18,9 +19,9 @@ use crate::{
     cost::NanoUsd,
     error::{Error, Result},
     eval::{
-        EVAL_STOP_NONE, LegEvalControl, PairedEvalRequest, PairedRead, PoolEvalLogger, SavedScore,
-        WorkerEvalServer, WorkerEvalSpec, acquire_leg_checkpoint_lock, current_unix_ms,
-        evaluate_clean, evaluate_paired,
+        EVAL_STOP_NONE, EVAL_STOP_RUN, EvalMeter, LegEvalControl, PairedEvalRequest, PairedRead,
+        PoolEvalLogger, SavedScore, WorkerEvalServer, WorkerEvalSpec, acquire_leg_checkpoint_lock,
+        current_unix_ms, evaluate_clean, evaluate_paired,
     },
     plan::{HintTier, Plan, SwarmMode, TargetChoice, format_score, select_hint_tier},
     referee::{
@@ -158,6 +159,10 @@ pub struct RunState {
     #[serde(default)]
     pub islands: Vec<IslandState>,
     pub completed_legs: Vec<LegRecord>,
+    /// Evaluator invocations made while legs ran (worker reads, harvest and in-flight
+    /// verification, paired-gate reads, seed verification). The `init` baseline is not counted.
+    #[serde(default)]
+    pub evals_used: u64,
 }
 
 impl RunState {
@@ -169,6 +174,7 @@ impl RunState {
             total_spent_usd: setup_cost,
             islands: Vec::new(),
             completed_legs: Vec::new(),
+            evals_used: 0,
         }
     }
 }
@@ -202,6 +208,8 @@ pub(crate) struct RunOptions<'a> {
     pub(crate) no_hint: bool,
     /// `--evals-per-leg` / `--leg-minutes`: `None` keeps upstream leg endings.
     pub(crate) leg_budget: Option<LegBudget>,
+    /// Counts every evaluation of the run and enforces `--eval-budget` when one is set.
+    pub(crate) eval_meter: Arc<EvalMeter>,
 }
 
 struct SharedPool {
@@ -226,6 +234,9 @@ struct LegAssignment {
     consecutive_stalls: u32,
     plateau_threshold: u8,
     reserved_cap: NanoUsd,
+    /// Evaluations still set aside for this leg's host-side reads (harvest verification and the
+    /// paired gate); whatever is left is released when the leg completes.
+    eval_reserve: Cell<u64>,
 }
 
 struct StagedLeg<'a> {
@@ -345,12 +356,21 @@ pub(crate) fn run_research_loop(
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         *state = guard.state.clone();
     }
+    state.evals_used = opts.eval_meter.used();
     write_json_atomic(&opts.state_dir.join("state.json"), state)?;
 
     if let Some(first_err) = worker_errors.into_iter().next() {
         return Err(first_err);
     }
 
+    if let Some(cap) = opts.eval_meter.cap() {
+        writeln!(
+            err_out,
+            "nanoflush: evaluation budget · {} of {cap} used",
+            state.evals_used
+        )
+        .map_err(|err| Error::io("write eval budget summary", Path::new("stderr"), err))?;
+    }
     writeln!(
         err_out,
         "nanoflush: finished (workers={}, mode={}) · best score = {}{} · total spend = {} across {} leg(s)",
@@ -406,6 +426,11 @@ fn ensure_islands_initialized(
 
     let mut verified_seeds: Vec<(PathBuf, f64, u64)> = Vec::new();
     for (idx, seed_dir) in opts.seed_dirs.iter().enumerate() {
+        if !opts.eval_meter.take_free(1) {
+            return Err(Error::Usage(
+                "--eval-budget is too small to verify every --seed-dir".to_owned(),
+            ));
+        }
         let eval = evaluate_clean(
             &base_dir,
             seed_dir,
@@ -696,6 +721,20 @@ fn acquire_next_leg(
             }
         }
 
+        // Set aside the host-side reads this leg will need at its end, and require that at least
+        // one more evaluation is left for its worker. Reservations held by running legs come
+        // back when they complete, so wait for those before giving up.
+        let host_reserve = leg_host_eval_reserve(opts);
+        if !opts.eval_meter.reserve(host_reserve, 1) {
+            if guard.inflight_workers > 0 {
+                guard = cvar
+                    .wait(guard)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                continue;
+            }
+            return Ok(None);
+        }
+
         let leg_number = guard.next_leg_number;
         guard.next_leg_number = guard.next_leg_number.saturating_add(1);
         guard.legs_launched = guard.legs_launched.saturating_add(1);
@@ -703,7 +742,27 @@ fn acquire_next_leg(
         guard.active_legs.push((leg_number, slot_idx));
 
         let assignment = build_slot_assignment(slot_idx, leg_number, reserved_cap, opts, &guard);
+        assignment.eval_reserve.set(host_reserve);
         return Ok(Some(assignment));
+    }
+}
+
+/// Host-side evaluations one leg needs after its worker stops: one harvest verification read,
+/// plus one round of paired reads when the gate is on.
+fn leg_host_eval_reserve(opts: &RunOptions<'_>) -> u64 {
+    1 + opts.paired_gate.map_or(0, |gate| 2 * u64::from(gate.reads))
+}
+
+/// Spends `count` evaluations for `assignment`'s leg: from its reservation while that lasts,
+/// otherwise from whatever part of the run budget is free.
+fn take_leg_evals(opts: &RunOptions<'_>, assignment: &LegAssignment, count: u64) -> bool {
+    let held = assignment.eval_reserve.get();
+    if held >= count {
+        opts.eval_meter.take_reserved(count);
+        assignment.eval_reserve.set(held - count);
+        true
+    } else {
+        opts.eval_meter.take_free(count)
     }
 }
 
@@ -776,6 +835,12 @@ fn verify_and_promote_inflight_candidates(
             "live-promote-verify-{:04}-slot{requester_slot}",
             cand.inflight_leg
         ));
+        if !opts.eval_meter.take_free(1) {
+            // No free evaluations for an early promotion; the leg's own reservation still
+            // covers this candidate when the leg ends.
+            drop(remove_tree_force(&cand.stage_dir));
+            continue;
+        }
         let eval_res = evaluate_clean(
             &base_dir,
             &cand.stage_dir,
@@ -812,23 +877,26 @@ fn verify_and_promote_inflight_candidates(
                         .is_ok())
                 .then_some((guard.global_best_hash, guard.state.incumbent_score))
             };
+            let gate_evals = 2 * u64::from(gate.reads);
             let passed = snapshot.is_some_and(|(_, parent_score)| {
-                run_paired_gate(
-                    opts,
-                    plan,
-                    gate,
-                    &GateSubject {
-                        leg: cand.inflight_leg,
-                        island: u32::try_from(cand.owner_slot + 1).unwrap_or(u32::MAX),
-                        stage: "inflight",
-                        parent: "global",
-                        parent_recorded_score: parent_score,
-                        candidate_screen_score: verified.score,
-                    },
-                    &parent_stage,
-                    &cand.stage_dir,
-                    log_lock,
-                )
+                opts.eval_meter.take_free(gate_evals)
+                    && run_paired_gate(
+                        opts,
+                        plan,
+                        gate,
+                        &GateSubject {
+                            leg: cand.inflight_leg,
+                            island: u32::try_from(cand.owner_slot + 1).unwrap_or(u32::MAX),
+                            stage: "inflight",
+                            parent: "global",
+                            parent_recorded_score: parent_score,
+                            candidate_screen_score: verified.score,
+                            prepaid_evals: gate_evals,
+                        },
+                        &parent_stage,
+                        &cand.stage_dir,
+                        log_lock,
+                    )
             });
             drop(remove_tree_force(&parent_stage));
             if !passed {
@@ -861,6 +929,7 @@ fn verify_and_promote_inflight_candidates(
                     owner_isl.best_score = verified.score;
                     owner_isl.best_hash = winner_hash;
                 }
+                guard.state.evals_used = opts.eval_meter.used();
                 if let Err(err) =
                     write_json_atomic(&opts.state_dir.join("state.json"), &guard.state)
                 {
@@ -954,6 +1023,7 @@ fn build_slot_assignment(
                 consecutive_stalls: wave_stalls,
                 plateau_threshold: threshold,
                 reserved_cap,
+                eval_reserve: Cell::new(0),
             }
         }
         SwarmMode::Isolated => {
@@ -969,6 +1039,7 @@ fn build_slot_assignment(
                 consecutive_stalls: isl.consecutive_stalls,
                 plateau_threshold: threshold,
                 reserved_cap,
+                eval_reserve: Cell::new(0),
             }
         }
     }
@@ -1108,12 +1179,12 @@ fn execute_assigned_leg(
     );
     drop(staged.eval_server.take());
     let verified_best = harvest_leg_candidates(
-        opts.state_dir,
+        opts,
         plan,
         &staged.eval_checkpoint_dir,
         &staged.leg_root,
         seed_hash,
-        assignment.leg_number,
+        assignment,
         // Under an evaluation budget only candidates the worker spent an evaluation on count;
         // harvesting its last unevaluated edit would hand it one extra read.
         opts.leg_budget.is_none_or(|budget| budget.evals.is_none()),
@@ -1144,9 +1215,8 @@ fn execute_assigned_leg(
             .kit_files
             .as_ref()
             .map(|files| u32::try_from(files.len()).unwrap_or(u32::MAX)),
-        worker_evals: opts
-            .leg_budget
-            .map(|_| u32::try_from(staged.eval_control.worker_evals()).unwrap_or(u32::MAX)),
+        worker_evals: (opts.leg_budget.is_some() || opts.eval_meter.cap().is_some())
+            .then(|| u32::try_from(staged.eval_control.worker_evals()).unwrap_or(u32::MAX)),
     })
 }
 
@@ -1245,7 +1315,9 @@ fn complete_assigned_leg(
             ));
             let snapshot_ok = snapshot_keep_files(&parent.dir, &parent_stage, plan).is_ok();
             drop(guard);
+            let gate_evals = 2 * u64::from(gate.reads);
             let passed = snapshot_ok
+                && take_leg_evals(opts, assignment, gate_evals)
                 && run_paired_gate(
                     opts,
                     plan,
@@ -1257,6 +1329,7 @@ fn complete_assigned_leg(
                         parent: parent.kind,
                         parent_recorded_score: parent.recorded_score,
                         candidate_screen_score: *score,
+                        prepaid_evals: gate_evals,
                     },
                     &parent_stage,
                     winner_dir,
@@ -1273,6 +1346,8 @@ fn complete_assigned_leg(
         }
     }
     let gate_on = opts.paired_gate.is_some();
+    opts.eval_meter.release(assignment.eval_reserve.replace(0));
+    guard.state.evals_used = opts.eval_meter.used();
 
     guard
         .active_legs
@@ -1465,6 +1540,9 @@ struct GateSubject {
     parent: &'static str,
     parent_recorded_score: f64,
     candidate_screen_score: f64,
+    /// Evaluations the caller already took from the run budget for this gate (`2 * reads`);
+    /// whatever the reads do not use is refunded.
+    prepaid_evals: u64,
 }
 
 /// `true` when no gate is configured, or when a passing verdict exists for exactly the incumbent
@@ -1554,6 +1632,8 @@ fn run_paired_gate(
         reads: gate.reads,
     });
     drop(remove_tree_force(&scratch));
+    opts.eval_meter
+        .refund(subject.prepaid_evals.saturating_sub(outcome.evals_run));
     let mean_gain_pct = outcome.mean_gain_pct();
     let passed = mean_gain_pct.is_some_and(|mean| mean > 0.0 && mean >= gate.bar_pct);
     let event = PairedGateEvent {
@@ -1712,6 +1792,7 @@ fn stage_clean_leg<'a>(
         opts.leg_budget
             .and_then(|budget| budget.evals)
             .map(u64::from),
+        Arc::clone(&opts.eval_meter),
     ));
     let (server, bin_dir) = WorkerEvalServer::start(
         base_dir,
@@ -1907,7 +1988,11 @@ fn execute_single_leg_turn(
         if outcome.stop_reason == StopReason::EvalBudgetReached
             || ctx.eval_control.stop_code() != EVAL_STOP_NONE
         {
-            break "eval_budget_reached";
+            break if ctx.eval_control.stop_code() == EVAL_STOP_RUN {
+                "run_eval_budget_reached"
+            } else {
+                "eval_budget_reached"
+            };
         }
         if outcome.stop_reason == StopReason::BudgetReached
             || total_spent >= ctx.leg_cap
@@ -2021,14 +2106,16 @@ fn read_leg_checkpoint_score(checkpoint_root: &Path) -> Option<f64> {
 }
 
 fn harvest_leg_candidates(
-    state_dir: &Path,
+    opts: &RunOptions<'_>,
     plan: &Plan,
     eval_checkpoint_dir: &Path,
     leg_root: &Path,
     seed_hash: Option<u64>,
-    leg_number: u32,
+    assignment: &LegAssignment,
     include_work_dir: bool,
 ) -> Option<(f64, PathBuf, u64)> {
+    let state_dir = opts.state_dir;
+    let leg_number = assignment.leg_number;
     let base_dir = state_dir.join("base");
     let verify_scratch = state_dir
         .join("scratch")
@@ -2051,6 +2138,16 @@ fn harvest_leg_candidates(
     }
     let mut best: Option<(f64, PathBuf, u64)> = None;
     for (idx, candidate_dir) in sources.iter().enumerate() {
+        // The first source is paid from the leg's reservation; a second one (an edit the worker
+        // never evaluated) is verified only if the run budget still has a free evaluation.
+        let paid = if idx == 0 {
+            take_leg_evals(opts, assignment, 1)
+        } else {
+            opts.eval_meter.take_free(1)
+        };
+        if !paid {
+            continue;
+        }
         let Ok(eval) = evaluate_clean(
             &base_dir,
             candidate_dir,

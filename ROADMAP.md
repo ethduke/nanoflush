@@ -11,60 +11,22 @@ fork flag set, behaviour is upstream's.
 | :--- | :--- | :--- |
 | Curated kit in every fresh branch | `--kit DIR` | `workspace.rs` `stage_readonly_kit`; `runner.rs` `stage_clean_leg`, `build_worker_prompt` |
 | Promotion only on a paired gain | `--paired-reads K`, `--promote-bar PERCENT` | `eval.rs` `evaluate_paired`; `runner.rs` `run_paired_gate`, `complete_assigned_leg`, `verify_and_promote_inflight_candidates` |
+| Fixed leg budgets instead of the referee | `--evals-per-leg N`, `--leg-minutes M` | `eval.rs` `LegEvalControl`; `agent.rs` `stop_flag`; `runner.rs` `execute_single_leg_turn`, `harvest_leg_candidates` |
+| One evaluation budget for the whole run | `--eval-budget N` | `eval.rs` `EvalMeter`; `runner.rs` `acquire_next_leg`, `take_leg_evals`, `leg_host_eval_reserve` |
+| No numeric stretch target | `--no-hint` | `runner.rs` `execute_assigned_leg` |
 | Something noisy to test against | — | `examples/toy-schedule-noisy` |
 
 ## Not built yet
 
 Each item is meant to stay opt-in and to be testable through the mock-`nanocode` tests in
-`tests/end_to_end.rs`. Suggested order is top to bottom: the first three are small and remove
-confounds from any arm-against-arm run; the rest build on a shared "promotion pipeline".
+`tests/end_to_end.rs`. Suggested order is top to bottom; items 5 to 8 build on a shared "promotion pipeline".
 
-### 1. Fixed per-leg budgets instead of the referee: `--evals-per-leg N`, `--leg-minutes M`
+### Known limits of the budgets that are built
 
-- **`src/eval.rs`** — `handle_ipc_eval_request` is the single choke point for worker-initiated
-  evaluations. Count requests per leg there (the count belongs next to `spec` in
-  `WorkerEvalServer::start`) and answer with a clear "evaluation budget used up" error once `N`
-  is reached. Note that the server spawns one thread per request, so a worker may run several
-  evaluations at once; the counter has to be atomic and decide before the evaluation starts.
-- **`src/runner.rs`** — `execute_single_leg_turn` owns the turn loop. Two changes:
-  1. A leg must end when the eval budget is used up. The cheapest signal is a flag the eval
-     server sets and `pump_events` polls, next to the existing cost-cap check.
-  2. A leg must *not* end early. Today, with `--no-referee`, the loop breaks with `"completed"`
-     the first time the worker ends its turn (`if !opts.referee_enabled || session_id.is_none()`),
-     and only the referee path resumes the session. A fixed-budget leg needs the
-     `--resume` continuation decoupled from `referee_enabled`: resume until evals or minutes run
-     out.
-- **`src/agent.rs`** — `pump_events` / `StopReason`: add an `EvalBudgetReached` reason.
-- **`src/cli.rs`** — `--leg-minutes` can reuse `leg_timeout_secs` (`--leg-timeout` already is a
-  wall-clock limit, default 7200 s); the new part is that it becomes the *intended* end of the
-  leg rather than a safety net. Both flags should imply `--no-referee`.
-- **Prompt** — `build_worker_prompt` should state the budget when one is set (it currently says
-  the session "can reset at any moment").
-
-### 2. Global `--eval-budget N`
-
-Evaluations happen in seven places, all through `eval.rs` `evaluate_clean`: the `init` baseline
-(`setup.rs`), `--seed-dir` verification (`runner.rs` `ensure_islands_initialized`), the worker shim
-(`eval.rs` `execute_worker_eval_against_dirs`), harvest verification (`runner.rs`
-`harvest_leg_candidates`), in-flight verification (`verify_and_promote_inflight_candidates`), the
-paired reads (`evaluate_paired`) and `nanoflush eval` (`cli.rs`).
-
-- **`src/eval.rs`** — add a shared counter (an `Arc<AtomicU64>` handed to `evaluate_clean` callers,
-  or carried inside `PoolEvalLogger`, which already travels to every worker eval server) and
-  persist the running total in `state.json` so a resumed run keeps counting.
-- **`src/runner.rs`** — `acquire_next_leg` must stop launching legs when the remaining budget
-  cannot cover a leg (mirror the `BudgetGrant` logic used for USD), and the paired gate must
-  reserve its `2K` reads before it starts.
-- Decide up front whether host-side reads (harvest, gate) count against the budget. For a fair
-  comparison they should: the gate is exactly where this method spends extra evaluations.
-
-### 3. `--no-hint` (not in the original list; found while reading the code)
-
-Every leg after the first gets a numeric stretch target from a model call
-(`plan.rs` `select_target` → `referee.rs` `generate_dynamic_stretch_target`). Fork-and-Flush has
-no such hint, so an arm that is meant to isolate one rule still differs from the hand-run method
-by this one. A flag that forces `TargetChoice::Unhinted` on every leg is a few lines in
-`plan.rs` / `runner.rs` `execute_assigned_leg` and removes that confound.
+- `--eval-budget` counts invocations, not evaluator seconds. An evaluator with very uneven run time still makes arms unequal in wall-clock.
+- A gate round beyond the first in one leg (the incumbent moved while the reads ran) and a second harvest source are paid from the free part of the budget; when none is left the candidate is not promoted.
+- An in-flight seed promotion is skipped, not queued, when the free budget cannot pay for it; the owning leg's reservation still covers the candidate at leg end.
+- The fork flags are not persisted (see "Persist the fork flags"), so a resumed run must repeat `--eval-budget`; `evals_used` itself is persisted.
 
 ### 4. Re-baseline the incumbent on the paired mean (follow-on to the gate)
 

@@ -3124,3 +3124,115 @@ fn fixed_leg_budgets_end_legs_on_evals_or_minutes_and_resume_early_wrap_ups() {
 
     drop(remove_tree_force(&root));
 }
+
+#[test]
+fn eval_budget_caps_all_evaluations_of_a_run_and_reserves_host_reads() {
+    let root = make_temp_dir("eval-budget");
+
+    // No budget: evaluations are still counted, and all five legs run (1 worker read + 1
+    // verification read each).
+    let (repo, _, out) = run_budget_arm(
+        &root.join("uncapped"),
+        "step",
+        SAMPLE_EVAL,
+        &["--legs", "5", "--no-referee", "--no-hint"],
+    );
+    assert_run_ok(&out);
+    let (_, legs) = read_history(&repo);
+    assert_eq!(legs.len(), 5);
+    assert!(legs[0].get("worker_evals").is_none());
+    assert_eq!(read_status_json(&repo)["evals_used"].as_u64(), Some(10));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("evaluation budget"));
+
+    // --eval-budget 6: the same run stops launching legs after three.
+    let (repo, _, out) = run_budget_arm(
+        &root.join("capped"),
+        "step",
+        SAMPLE_EVAL,
+        &[
+            "--legs",
+            "5",
+            "--no-referee",
+            "--no-hint",
+            "--eval-budget",
+            "6",
+        ],
+    );
+    assert_run_ok(&out);
+    let (_, legs) = read_history(&repo);
+    assert_eq!(legs.len(), 3);
+    let status = read_status_json(&repo);
+    assert_eq!(status["evals_used"].as_u64(), Some(6));
+    assert_eq!(status["incumbent_score"].as_f64(), Some(850.0));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("evaluation budget · 6 of 6 used"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // --eval-budget 4, a worker that wants eight evaluations: it gets three, because the
+    // fourth is held back for verifying its result; the leg then ends and is still promoted.
+    let (repo, dump, out) = run_budget_arm(
+        &root.join("greedy"),
+        "greedy",
+        SAMPLE_EVAL,
+        &["--legs", "1", "--no-referee", "--eval-budget", "4"],
+    );
+    assert_run_ok(&out);
+    let (_, legs) = read_history(&repo);
+    assert_eq!(
+        legs[0]["stop_reason"].as_str(),
+        Some("run_eval_budget_reached")
+    );
+    assert_eq!(legs[0]["worker_evals"].as_u64(), Some(3));
+    let status = read_status_json(&repo);
+    assert_eq!(status["evals_used"].as_u64(), Some(4));
+    assert_eq!(status["incumbent_score"].as_f64(), Some(850.0));
+    let attempts = read_json_lines(&dump.join("evals.log"));
+    assert!(attempts.len() > 3, "{attempts:?}");
+    assert!(
+        attempts[3]["stderr"]
+            .as_str()
+            .unwrap()
+            .contains("run's evaluation budget is used up"),
+        "{attempts:?}"
+    );
+
+    // With the paired gate a leg reserves 1 + 2K host reads. Budget 9, K = 2: the first leg
+    // uses 6 (1 worker, 1 verification, 4 gate reads); a second leg would need 5 reserved plus
+    // one for its worker, which does not fit, so it is never launched.
+    let (repo, _, out) = run_budget_arm(
+        &root.join("gated"),
+        "step",
+        SAMPLE_EVAL,
+        &[
+            "--legs",
+            "3",
+            "--no-referee",
+            "--no-hint",
+            "--paired-reads",
+            "2",
+            "--eval-budget",
+            "9",
+        ],
+    );
+    assert_run_ok(&out);
+    let (gates, legs) = read_history(&repo);
+    assert_eq!(legs.len(), 1);
+    assert_eq!(gates.len(), 1);
+    assert_eq!(gates[0]["passed"].as_bool(), Some(true));
+    let status = read_status_json(&repo);
+    assert_eq!(status["evals_used"].as_u64(), Some(6));
+    assert_eq!(status["incumbent_score"].as_f64(), Some(950.0));
+
+    let (_, _, out) = run_budget_arm(
+        &root.join("bad"),
+        "step",
+        SAMPLE_EVAL,
+        &["--eval-budget", "0"],
+    );
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--eval-budget must be at least 1"));
+
+    drop(remove_tree_force(&root));
+}
