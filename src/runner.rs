@@ -18,8 +18,9 @@ use crate::{
     cost::NanoUsd,
     error::{Error, Result},
     eval::{
-        PoolEvalLogger, SavedScore, WorkerEvalServer, WorkerEvalSpec, acquire_leg_checkpoint_lock,
-        evaluate_clean,
+        PairedEvalRequest, PairedRead, PoolEvalLogger, SavedScore, WorkerEvalServer,
+        WorkerEvalSpec, acquire_leg_checkpoint_lock, current_unix_ms, evaluate_clean,
+        evaluate_paired,
     },
     plan::{HintTier, Plan, SwarmMode, TargetChoice, format_score, select_hint_tier},
     referee::{
@@ -84,6 +85,43 @@ pub struct LegRecord {
     /// Number of read-only `--kit` files staged into this leg's workspace (absent without `--kit`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kit_files: Option<u32>,
+    /// `true` when the paired-read gate (`--paired-reads`) refused to promote this leg's best
+    /// candidate even though its single verified score beat the incumbent (absent otherwise).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub gate_rejected: bool,
+}
+
+/// `--paired-reads K --promote-bar P`: promotion gate configuration.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PairedGate {
+    pub(crate) reads: u32,
+    pub(crate) bar_pct: f64,
+}
+
+/// One paired-read gate decision, appended to `history.jsonl` as its own line
+/// (`"event": "paired_gate"`) at the moment the gate runs.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PairedGateEvent {
+    pub event: String,
+    pub unix_ms: u64,
+    pub leg: u32,
+    pub island: u32,
+    /// `"leg_end"` (harvested candidate) or `"inflight"` (mid-leg greedy seed promotion).
+    pub stage: String,
+    /// Which incumbent the candidate would replace: `"global"` or `"island"`.
+    pub parent: String,
+    /// The incumbent's recorded score and the candidate's single verified score that passed the
+    /// upstream better-than screen and triggered the gate.
+    pub parent_recorded_score: f64,
+    pub candidate_screen_score: f64,
+    pub reads_requested: u32,
+    pub bar_pct: f64,
+    pub pairs: Vec<PairedRead>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_gain_pct: Option<f64>,
+    pub passed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -146,6 +184,8 @@ pub(crate) struct RunOptions<'a> {
     pub(crate) apply_to_workspace: bool,
     /// `--kit DIR`: curated folder copied read-only into every fresh leg workspace as `kit/`.
     pub(crate) kit_dir: Option<&'a Path>,
+    /// `--paired-reads` / `--promote-bar`: `None` keeps upstream single-eval greedy promotion.
+    pub(crate) paired_gate: Option<PairedGate>,
 }
 
 struct SharedPool {
@@ -733,6 +773,54 @@ fn verify_and_promote_inflight_candidates(
             continue;
         };
 
+        // Paired-read gate (opt-in): the candidate must beat a snapshot of the current global
+        // best over K back-to-back reads, and that global best must still be the incumbent when
+        // the reads finish.
+        let mut gated_parent_hash = None;
+        if let Some(gate) = opts.paired_gate {
+            let cand_hash = hash_keep_files(&cand.stage_dir, &plan.keep).unwrap_or(0);
+            let parent_stage = opts.state_dir.join("scratch").join(format!(
+                "paired-parent-inflight-{:04}-slot{requester_slot}",
+                cand.inflight_leg
+            ));
+            let snapshot = {
+                let guard = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                (plan
+                    .direction
+                    .is_better(verified.score, guard.state.incumbent_score)
+                    && cand_hash != guard.global_best_hash
+                    && snapshot_keep_files(&opts.state_dir.join("best"), &parent_stage, plan)
+                        .is_ok())
+                .then_some((guard.global_best_hash, guard.state.incumbent_score))
+            };
+            let passed = snapshot.is_some_and(|(_, parent_score)| {
+                run_paired_gate(
+                    opts,
+                    plan,
+                    gate,
+                    &GateSubject {
+                        leg: cand.inflight_leg,
+                        island: u32::try_from(cand.owner_slot + 1).unwrap_or(u32::MAX),
+                        stage: "inflight",
+                        parent: "global",
+                        parent_recorded_score: parent_score,
+                        candidate_screen_score: verified.score,
+                    },
+                    &parent_stage,
+                    &cand.stage_dir,
+                    log_lock,
+                )
+            });
+            drop(remove_tree_force(&parent_stage));
+            if !passed {
+                drop(remove_tree_force(&cand.stage_dir));
+                continue;
+            }
+            gated_parent_hash = snapshot.map(|(hash, _)| hash);
+        }
+
         let mut promoted_score = None;
         {
             let mut guard = lock
@@ -741,6 +829,7 @@ fn verify_and_promote_inflight_candidates(
             if plan
                 .direction
                 .is_better(verified.score, guard.state.incumbent_score)
+                && gated_parent_hash.is_none_or(|hash| hash == guard.global_best_hash)
             {
                 let winner_hash = hash_keep_files(&cand.stage_dir, &plan.keep).unwrap_or(0);
                 if let Err(err) = promote_new_incumbent(opts, plan, &cand.stage_dir) {
@@ -1100,6 +1189,61 @@ fn complete_assigned_leg(
     let mut guard = lock
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    // Paired-read gate (opt-in). The reads run with the pool unlocked; the loop re-checks under
+    // the lock afterwards so a verdict is only ever applied to the incumbent it was read against.
+    let mut gate_verdicts: Vec<GateVerdict> = Vec::new();
+    if let (Some(gate), Ok(executed)) = (opts.paired_gate, leg_res.as_ref())
+        && let Some((score, winner_dir, winner_hash)) = executed.verified_best.as_ref()
+    {
+        while gate_verdicts.len() < MAX_GATE_ROUNDS_PER_LEG {
+            let pending = pending_gate_parents(
+                opts,
+                plan,
+                &guard,
+                assignment,
+                (*score, *winner_hash),
+                &gate_verdicts,
+            );
+            let Some(parent) = pending else {
+                break;
+            };
+            let parent_stage = opts.state_dir.join("scratch").join(format!(
+                "paired-parent-{:04}-{}",
+                assignment.leg_number,
+                gate_verdicts.len()
+            ));
+            let snapshot_ok = snapshot_keep_files(&parent.dir, &parent_stage, plan).is_ok();
+            drop(guard);
+            let passed = snapshot_ok
+                && run_paired_gate(
+                    opts,
+                    plan,
+                    gate,
+                    &GateSubject {
+                        leg: assignment.leg_number,
+                        island: u32::try_from(assignment.island_idx + 1).unwrap_or(u32::MAX),
+                        stage: "leg_end",
+                        parent: parent.kind,
+                        parent_recorded_score: parent.recorded_score,
+                        candidate_screen_score: *score,
+                    },
+                    &parent_stage,
+                    winner_dir,
+                    log_lock,
+                );
+            drop(remove_tree_force(&parent_stage));
+            gate_verdicts.push(GateVerdict {
+                parent_hash: parent.hash,
+                passed,
+            });
+            guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+    let gate_on = opts.paired_gate.is_some();
+
     guard
         .active_legs
         .retain(|&(lnum, _)| lnum != assignment.leg_number);
@@ -1154,7 +1298,21 @@ fn complete_assigned_leg(
             SwarmMode::Greedy => beat_starting_seed,
             SwarmMode::Isolated => true,
         };
-        if (island_eligible && plan.direction.is_better(score, island_prev))
+        let beats_global = plan.direction.is_better(score, guard.state.incumbent_score);
+        let global_gate_ok =
+            gate_allows(gate_on, &gate_verdicts, guard.global_best_hash, winner_hash);
+        // Greedy island slots are bookkeeping only (legs seed from the global best), so under the
+        // gate they follow the global verdict; isolated islands are gated against their own best.
+        let island_gate_ok = match opts.swarm_mode {
+            SwarmMode::Greedy => !gate_on || (beats_global && global_gate_ok),
+            SwarmMode::Isolated => gate_allows(
+                gate_on,
+                &gate_verdicts,
+                guard.state.islands[slot_idx].best_hash,
+                winner_hash,
+            ),
+        };
+        if (island_eligible && plan.direction.is_better(score, island_prev) && island_gate_ok)
             || already_credited_island
         {
             let isl_best_dir = island_dir(opts.state_dir, island_id).join("best");
@@ -1163,9 +1321,12 @@ fn complete_assigned_leg(
             guard.state.islands[slot_idx].best_hash = winner_hash;
             improved_island = true;
         }
+        // Under the gate a noisy evaluator can score the already-promoted file differently, so the
+        // file fingerprint also counts as proof that this leg's candidate is the incumbent.
         let already_credited_global = guard.state.incumbent_leg == Some(assignment.leg_number)
-            && (score - guard.state.incumbent_score).abs() <= 1e-9;
-        if plan.direction.is_better(score, guard.state.incumbent_score) {
+            && ((score - guard.state.incumbent_score).abs() <= 1e-9
+                || (gate_on && winner_hash == guard.global_best_hash));
+        if beats_global && global_gate_ok {
             promote_new_incumbent(opts, plan, winner_dir)?;
             guard.state.incumbent_score = score;
             guard.state.incumbent_leg = Some(assignment.leg_number);
@@ -1232,6 +1393,9 @@ fn complete_assigned_leg(
         stop_reason: executed.stop_reason,
         referee_checks: executed.referee_checks,
         kit_files: executed.kit_files,
+        gate_rejected: gate_verdicts.iter().any(|verdict| !verdict.passed)
+            && !improved_island
+            && !improved_global,
     };
 
     guard.state.completed_legs.push(record.clone());
@@ -1249,7 +1413,164 @@ fn complete_assigned_leg(
     Ok(())
 }
 
+const MAX_GATE_ROUNDS_PER_LEG: usize = 6;
+
+struct GateVerdict {
+    parent_hash: u64,
+    passed: bool,
+}
+
+struct GateParent {
+    kind: &'static str,
+    dir: PathBuf,
+    hash: u64,
+    recorded_score: f64,
+}
+
+struct GateSubject {
+    leg: u32,
+    island: u32,
+    stage: &'static str,
+    parent: &'static str,
+    parent_recorded_score: f64,
+    candidate_screen_score: f64,
+}
+
+/// `true` when no gate is configured, or when a passing verdict exists for exactly the incumbent
+/// (`parent_hash`) that is about to be replaced. A candidate identical to that incumbent never
+/// passes: re-reading the same file must not ratchet the recorded score.
+fn gate_allows(
+    gate_on: bool,
+    verdicts: &[GateVerdict],
+    parent_hash: u64,
+    winner_hash: u64,
+) -> bool {
+    if !gate_on {
+        return true;
+    }
+    parent_hash != winner_hash
+        && verdicts
+            .iter()
+            .any(|verdict| verdict.parent_hash == parent_hash && verdict.passed)
+}
+
+/// Returns the next incumbent this leg's candidate would replace (by the upstream single-score
+/// screen) for which no paired verdict exists yet.
+fn pending_gate_parents(
+    opts: &RunOptions<'_>,
+    plan: &Plan,
+    pool: &SharedPool,
+    assignment: &LegAssignment,
+    (score, winner_hash): (f64, u64),
+    verdicts: &[GateVerdict],
+) -> Option<GateParent> {
+    let judged = |hash: u64| verdicts.iter().any(|verdict| verdict.parent_hash == hash);
+    if opts.swarm_mode == SwarmMode::Isolated {
+        let isl = &pool.state.islands[assignment.island_idx];
+        if plan.direction.is_better(score, isl.best_score)
+            && isl.best_hash != winner_hash
+            && !judged(isl.best_hash)
+        {
+            return Some(GateParent {
+                kind: "island",
+                dir: island_dir(opts.state_dir, isl.island).join("best"),
+                hash: isl.best_hash,
+                recorded_score: isl.best_score,
+            });
+        }
+    }
+    (plan.direction.is_better(score, pool.state.incumbent_score)
+        && pool.global_best_hash != winner_hash
+        && !judged(pool.global_best_hash))
+    .then(|| GateParent {
+        kind: "global",
+        dir: opts.state_dir.join("best"),
+        hash: pool.global_best_hash,
+        recorded_score: pool.state.incumbent_score,
+    })
+}
+
+fn snapshot_keep_files(source: &Path, dest: &Path, plan: &Plan) -> Result<()> {
+    remove_tree_force(dest)?;
+    fs::create_dir_all(dest).map_err(|err| Error::io("create gate parent snapshot", dest, err))?;
+    overlay_keep_files(source, dest, &plan.keep)
+}
+
+/// Runs the paired reads for one candidate against one incumbent snapshot, appends the decision
+/// to `history.jsonl`, logs it, and returns whether the mean paired gain cleared the bar.
+fn run_paired_gate(
+    opts: &RunOptions<'_>,
+    plan: &Plan,
+    gate: PairedGate,
+    subject: &GateSubject,
+    parent_dir: &Path,
+    candidate_dir: &Path,
+    log_lock: &Arc<Mutex<()>>,
+) -> bool {
+    let scratch = opts.state_dir.join("scratch").join(format!(
+        "paired-gate-{:04}-{}-{}",
+        subject.leg, subject.stage, subject.parent
+    ));
+    let outcome = evaluate_paired(&PairedEvalRequest {
+        base_snapshot: &opts.state_dir.join("base"),
+        parent_source: parent_dir,
+        candidate_source: candidate_dir,
+        keep: &plan.keep,
+        eval_command: &plan.eval_command,
+        scratch_parent: &scratch,
+        timeout_secs: plan.eval_timeout_secs,
+        direction: plan.direction,
+        reads: gate.reads,
+    });
+    drop(remove_tree_force(&scratch));
+    let mean_gain_pct = outcome.mean_gain_pct();
+    let passed = mean_gain_pct.is_some_and(|mean| mean > 0.0 && mean >= gate.bar_pct);
+    let event = PairedGateEvent {
+        event: "paired_gate".to_owned(),
+        unix_ms: current_unix_ms(),
+        leg: subject.leg,
+        island: subject.island,
+        stage: subject.stage.to_owned(),
+        parent: subject.parent.to_owned(),
+        parent_recorded_score: subject.parent_recorded_score,
+        candidate_screen_score: subject.candidate_screen_score,
+        reads_requested: gate.reads,
+        bar_pct: gate.bar_pct,
+        pairs: outcome.pairs,
+        mean_gain_pct,
+        passed,
+        error: outcome.error,
+    };
+
+    let _lguard = log_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    drop(append_history_line(opts.state_dir, &event));
+    let detail = match (event.mean_gain_pct, event.error.as_deref()) {
+        (Some(mean), _) => format!("mean paired gain {mean:+.3}% vs bar {}%", gate.bar_pct),
+        (None, Some(err)) => format!("reads failed ({err})"),
+        (None, None) => "reads incomplete".to_owned(),
+    };
+    let mut stderr = std::io::stderr();
+    drop(writeln!(
+        stderr,
+        "nanoflush: paired gate · leg {:02} (island {:02}, {}) vs {} best · {}/{} pair(s) · {detail} -> {}",
+        subject.leg,
+        subject.island,
+        subject.stage,
+        subject.parent,
+        event.pairs.len(),
+        gate.reads,
+        if passed { "PROMOTE" } else { "REJECT" },
+    ));
+    passed
+}
+
 fn append_history_record(state_dir: &Path, record: &LegRecord) -> Result<()> {
+    append_history_line(state_dir, record)
+}
+
+fn append_history_line<T: Serialize>(state_dir: &Path, record: &T) -> Result<()> {
     let history_path = state_dir.join("history.jsonl");
     let mut line = serde_json::to_vec(record).map_err(|err| Error::json("encode history", err))?;
     line.push(b'\n');
@@ -1273,6 +1594,12 @@ fn log_leg_done(plan: &Plan, record: &LegRecord, incumbent_now: f64) {
         (Some(score), false, true) => format!(
             "NEW ISLAND BEST {}{unit} (global stays {})",
             format_score(score),
+            format_score(incumbent_now)
+        ),
+        (Some(score), false, false) if record.gate_rejected => format!(
+            "leg best {}{unit} REJECTED by paired gate (island stays {}, global {})",
+            format_score(score),
+            format_score(record.island_best_after),
             format_score(incumbent_now)
         ),
         (Some(score), false, false) => format!(

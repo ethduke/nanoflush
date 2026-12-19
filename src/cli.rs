@@ -16,8 +16,8 @@ use crate::{
     plan::{Direction, Plan, SwarmMode, TargetChoice, format_score},
     referee::{DEFAULT_REFEREE_THINKING, DEFAULT_REFEREE_WALL_INTERVAL_SECS},
     runner::{
-        RunOptions, RunState, default_base_threshold, load_or_init_state, run_research_loop,
-        unit_pad,
+        PairedGate, RunOptions, RunState, default_base_threshold, load_or_init_state,
+        run_research_loop, unit_pad,
     },
     setup::{SetupOptions, initialize_research_plan, load_plan},
     workspace::write_json_atomic,
@@ -88,6 +88,9 @@ options:
       --eval-timeout SECS          per-evaluation timeout in seconds (default: 300)
       --leg-timeout SECS           per-leg wall-clock safety limit in seconds (default: 7200)
       --kit DIR                    [nanoflush] copy DIR read-only into every fresh leg workspace as kit/ and mention it in the worker prompt
+      --paired-reads K             [nanoflush] promotion gate: before a candidate replaces the global or island best, evaluate
+                                   parent and candidate back to back K times in fresh trees (default: off = single-eval greedy)
+      --promote-bar PERCENT        [nanoflush] with --paired-reads: promote only if the mean paired gain is > 0 and >= PERCENT (default: 0)
       --no-apply                   do not copy new record submissions back into workspace
       --reinit                     re-initialize .nanoflush/plan.json even if it already exists
   -y, --yes                        start optimization legs immediately after setup without prompting
@@ -372,6 +375,8 @@ const fn common_allowed_flags() -> &'static [&'static str] {
         "eval-timeout",
         "leg-timeout",
         "kit",
+        "paired-reads",
+        "promote-bar",
     ]
 }
 
@@ -621,6 +626,7 @@ fn execute_legs(
     if leg_timeout_secs == 0 {
         return Err(Error::Usage("--leg-timeout must be >= 1".to_owned()));
     }
+    let paired_gate = parse_paired_gate(parsed)?;
     let kit_dir = parsed
         .one("kit")?
         .map(|raw| {
@@ -650,11 +656,45 @@ fn execute_legs(
             leg_timeout_secs,
             apply_to_workspace: !parsed.flag("no-apply"),
             kit_dir: kit_dir.as_deref(),
+            paired_gate,
         },
         plan,
         state,
         err_out,
     )
+}
+
+fn parse_paired_gate(parsed: &ParsedArgs) -> Result<Option<PairedGate>> {
+    let reads = parsed.parse_u32("paired-reads")?;
+    let bar_raw = parsed.one("promote-bar")?;
+    let Some(reads) = reads else {
+        if bar_raw.is_some() {
+            return Err(Error::Usage(
+                "--promote-bar requires --paired-reads K".to_owned(),
+            ));
+        }
+        return Ok(None);
+    };
+    if reads == 0 {
+        return Err(Error::Usage(
+            "--paired-reads must be at least 1 (omit the flag to disable the gate)".to_owned(),
+        ));
+    }
+    let bar_pct = match bar_raw {
+        None => 0.0,
+        Some(raw) => {
+            let cleaned = raw.trim().trim_end_matches('%');
+            match cleaned.parse::<f64>() {
+                Ok(val) if val.is_finite() && val >= 0.0 => val,
+                _ => {
+                    return Err(Error::Usage(format!(
+                        "--promote-bar must be a non-negative percentage, got {raw:?}"
+                    )));
+                }
+            }
+        }
+    };
+    Ok(Some(PairedGate { reads, bar_pct }))
 }
 
 fn parse_positive_usd(flag_name: &str, raw: &str) -> Result<NanoUsd> {

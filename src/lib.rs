@@ -34,6 +34,7 @@ pub mod workspace;
 pub use cli::{dispatch, main_entry};
 pub use cost::NanoUsd;
 pub use error::{Error, Result};
+pub use eval::PairedRead;
 pub use plan::{Direction, HintTier, Plan, SwarmMode, select_hint_tier};
 pub use referee::{RefereeCheckRecord, min_context_tokens_before_referee};
-pub use runner::{IslandState, LegRecord, RunState};
+pub use runner::{IslandState, LegRecord, PairedGateEvent, RunState};

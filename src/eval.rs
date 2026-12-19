@@ -126,6 +126,95 @@ pub(crate) fn evaluate_clean(
     run_result
 }
 
+/// One back-to-back read of the paired promotion gate (`--paired-reads`).
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+pub struct PairedRead {
+    pub parent: f64,
+    pub candidate: f64,
+    /// Direction-signed gain of `candidate` over `parent` in percent (positive = better).
+    pub gain_pct: f64,
+}
+
+pub(crate) struct PairedEvalRequest<'a> {
+    pub(crate) base_snapshot: &'a Path,
+    pub(crate) parent_source: &'a Path,
+    pub(crate) candidate_source: &'a Path,
+    pub(crate) keep: &'a [String],
+    pub(crate) eval_command: &'a str,
+    pub(crate) scratch_parent: &'a Path,
+    pub(crate) timeout_secs: u64,
+    pub(crate) direction: Direction,
+    pub(crate) reads: u32,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PairedOutcome {
+    pub(crate) pairs: Vec<PairedRead>,
+    pub(crate) reads_requested: u32,
+    pub(crate) error: Option<String>,
+}
+
+impl PairedOutcome {
+    /// Mean paired gain in percent, or `None` unless every requested pair was read successfully.
+    pub(crate) fn mean_gain_pct(&self) -> Option<f64> {
+        let count = u32::try_from(self.pairs.len()).ok()?;
+        if self.error.is_some() || count == 0 || count != self.reads_requested {
+            return None;
+        }
+        let sum: f64 = self.pairs.iter().map(|pair| pair.gain_pct).sum();
+        Some(sum / f64::from(count))
+    }
+}
+
+/// Evaluates `parent_source` and `candidate_source` back to back `reads` times, each read in its
+/// own fresh throwaway tree, alternating which of the two runs first so slow drift in the
+/// evaluator does not favour either side. Stops at the first failed evaluation.
+pub(crate) fn evaluate_paired(req: &PairedEvalRequest<'_>) -> PairedOutcome {
+    assert!(req.reads >= 1);
+    let read = |source: &Path| {
+        evaluate_clean(
+            req.base_snapshot,
+            source,
+            req.keep,
+            req.eval_command,
+            req.scratch_parent,
+            req.timeout_secs,
+        )
+        .map(|outcome| outcome.score)
+    };
+    let mut pairs = Vec::new();
+    let mut error = None;
+    for idx in 0..req.reads {
+        let (parent_res, cand_res) = if idx % 2 == 0 {
+            let parent_res = read(req.parent_source);
+            (parent_res, read(req.candidate_source))
+        } else {
+            let cand_res = read(req.candidate_source);
+            (read(req.parent_source), cand_res)
+        };
+        match (parent_res, cand_res) {
+            (Ok(parent), Ok(candidate)) => pairs.push(PairedRead {
+                parent,
+                candidate,
+                gain_pct: req.direction.gain_percent(parent, candidate),
+            }),
+            (Err(err), _) => {
+                error = Some(format!("parent evaluation failed: {err}"));
+                break;
+            }
+            (_, Err(err)) => {
+                error = Some(format!("candidate evaluation failed: {err}"));
+                break;
+            }
+        }
+    }
+    PairedOutcome {
+        pairs,
+        reads_requested: req.reads,
+        error,
+    }
+}
+
 fn run_eval_command(
     verify_dir: &Path,
     eval_tmp_dir: &Path,

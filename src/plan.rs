@@ -57,6 +57,22 @@ impl Direction {
             Self::Maximize => candidate > incumbent + MIN_ABSOLUTE_SCORE_DELTA,
         }
     }
+
+    /// Signed improvement of `candidate` over `parent` as a percentage of `|parent|`
+    /// (positive means the candidate is better). When `parent` is zero the gain is expressed in
+    /// hundredths of a score unit instead, so the result stays finite.
+    pub fn gain_percent(self, parent: f64, candidate: f64) -> f64 {
+        let raw = match self {
+            Self::Minimize => parent - candidate,
+            Self::Maximize => candidate - parent,
+        };
+        let denom = parent.abs();
+        if denom <= MIN_ABSOLUTE_SCORE_DELTA {
+            raw * 100.0
+        } else {
+            raw / denom * 100.0
+        }
+    }
 }
 
 impl fmt::Display for Direction {

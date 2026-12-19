@@ -725,19 +725,11 @@ fn greedy_vs_isolated_modes_multi_tier_portfolio_and_live_budget_reload() {
     drop(remove_tree_force(&root));
 }
 
-#[test]
-fn live_inflight_seed_promotion_shares_nanoclimb_eval_record_before_leg_ends() {
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("clock")
-        .as_nanos();
-    let root = std::env::temp_dir().join(format!("nanoflush-live-promo-{ts}"));
-    fs::create_dir_all(&root).expect("create test root");
-    let repo = stage_sample_repo(&root);
-    let mock_nc = root.join("mock_live_promo.py");
-    let flag_path = root.join("slot0_checkpointed.flag");
-
-    let script = format!(
+/// Mock `nanocode` for the live in-flight promotion tests: slot 0 checkpoints `120` through
+/// `nanoclimb-eval <tmp path>` and then stays busy for `slot0_hold_secs`, slot 1 finishes with
+/// `500`, and any leg seeded from `120` lands `85`.
+fn live_promo_mock_script(flag_path: &Path, slot0_hold_secs: f64) -> String {
+    format!(
         r#"#!/usr/bin/env python3
 import json, os, re, subprocess, sys, time
 
@@ -777,7 +769,7 @@ if slot == "0" and "return 1000" in src:
     open(cand_tmp, "w").write("def answer():\n    return 42\n\ndef cycles():\n    return 120\n")
     subprocess.run(["nanoclimb-eval", cand_tmp], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     open(flag, "w").write("ready\n")
-    time.sleep(0.9)
+    time.sleep({hold})
 elif slot == "1" and "return 1000" in src:
     deadline = time.time() + 4.0
     while not os.path.exists(flag) and time.time() < deadline:
@@ -791,8 +783,24 @@ elif "return 120" in src:
 emit(2, "model.call.completed", {{"call_index": 1, "model": "claude-opus-5-5", "usage": {{"input_tokens": 500, "output_tokens": 50, "cost": 0.25}}}})
 emit(3, "run.completed", {{"status": "completed", "usage": {{"input_tokens": 500, "output_tokens": 50, "cost": 0.25}}}})
 "#,
-        flag = flag_path.to_string_lossy()
-    );
+        flag = flag_path.to_string_lossy(),
+        hold = slot0_hold_secs
+    )
+}
+
+#[test]
+fn live_inflight_seed_promotion_shares_nanoclimb_eval_record_before_leg_ends() {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("nanoflush-live-promo-{ts}"));
+    fs::create_dir_all(&root).expect("create test root");
+    let repo = stage_sample_repo(&root);
+    let mock_nc = root.join("mock_live_promo.py");
+    let flag_path = root.join("slot0_checkpointed.flag");
+
+    let script = live_promo_mock_script(&flag_path, 0.9);
     fs::write(&mock_nc, script).unwrap();
     #[cfg(unix)]
     {
@@ -2441,6 +2449,290 @@ fn kit_flag_stages_readonly_kit_in_every_leg_and_default_prompt_is_unchanged() {
         "{}",
         String::from_utf8_lossy(&clash.stderr)
     );
+
+    drop(remove_tree_force(&root));
+}
+
+/// Mock `nanocode` that rewrites `solver.py` to report `new_cycles` and evaluates it once.
+fn fixed_step_mock_script(new_cycles: u32) -> String {
+    format!(
+        r#"#!/usr/bin/env python3
+import json, os, re, subprocess, sys
+
+args = sys.argv[1:]
+os.chdir(args[args.index("-C") + 1])
+prompt = sys.stdin.read()
+
+def emit(seq, kind, payload):
+    print(json.dumps({{"protocol_version": 1, "request_id": "req-gate", "seq": seq, "type": kind, "payload": payload}}), flush=True)
+
+emit(1, "input.accepted", {{"session_id": f"s-{{os.getpid()}}", "turn_id": "t1", "item_id": "i1", "kind": "prompt"}})
+if "numeric stretch goal" in prompt:
+    m = re.search(r"current solution \(([0-9.]+)", prompt)
+    cur = float(m.group(1)) if m else 200.0
+    emit(2, "assistant.message", {{"model_call_index": 1, "text": json.dumps({{"target": round(cur * 0.8), "direction": "below"}})}})
+    emit(3, "run.completed", {{"status": "completed", "cost_usd": 0.01}})
+    sys.exit(0)
+open("solver.py", "w").write("def answer():\n    return 42\n\ndef cycles():\n    return {new_cycles}\n")
+subprocess.run(["nanoclimb-eval"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+emit(2, "model.call.completed", {{"call_index": 1, "model": "claude-opus-5-5", "usage": {{"input_tokens": 500, "output_tokens": 50, "cost": 0.25}}}})
+emit(3, "run.completed", {{"status": "completed", "cost_usd": 0.25}})
+"#
+    )
+}
+
+fn run_fixed_step_arm(
+    root: &Path,
+    new_cycles: u32,
+    extra: &[&str],
+) -> (PathBuf, std::process::Output) {
+    fs::create_dir_all(root).expect("create arm root");
+    let repo = stage_sample_repo(root);
+    let mock_nc = root.join("mock_gate_nc.py");
+    write_executable(&mock_nc, &fixed_step_mock_script(new_cycles));
+    let mut args = vec![
+        "--cd",
+        repo.to_str().unwrap(),
+        "--nc",
+        mock_nc.to_str().unwrap(),
+        "--keep",
+        "solver.py",
+        "--eval",
+        "PYTHONPATH=. python3 tests/verify.py",
+        "--min",
+        "--unit",
+        "cycles",
+        "--legs",
+        "1",
+        "--no-referee",
+        "--yes",
+    ];
+    args.extend_from_slice(extra);
+    args.push("Minimize cycles in solver.py");
+    let out = Command::new(env!("CARGO_BIN_EXE_nanoflush"))
+        .args(&args)
+        .output()
+        .expect("run fixed-step arm");
+    (repo, out)
+}
+
+/// Splits `.nanoflush/history.jsonl` into paired-gate events and completed-leg records.
+fn read_history(repo: &Path) -> (Vec<Value>, Vec<Value>) {
+    let text = fs::read_to_string(repo.join(".nanoflush/history.jsonl")).expect("read history");
+    let lines: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("history line is json"))
+        .collect();
+    lines
+        .into_iter()
+        .partition(|line| line["event"].as_str() == Some("paired_gate"))
+}
+
+fn assert_run_ok(out: &std::process::Output) {
+    assert!(
+        out.status.success(),
+        "run failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn paired_gate_promotes_real_gain_rejects_gain_below_bar_and_is_off_by_default() {
+    let root = make_temp_dir("paired-gate");
+    let gate = ["--paired-reads", "3", "--promote-bar", "5"];
+
+    // Arm 1: a real 60% gain clears a 5% bar on all three back-to-back reads.
+    let (repo, out) = run_fixed_step_arm(&root.join("pass"), 400, &gate);
+    assert_run_ok(&out);
+    assert_eq!(
+        read_status_json(&repo)["incumbent_score"].as_f64(),
+        Some(400.0)
+    );
+    assert!(
+        fs::read_to_string(repo.join("solver.py"))
+            .unwrap()
+            .contains("return 400")
+    );
+    let (events, legs) = read_history(&repo);
+    assert_eq!(events.len(), 1);
+    let event = &events[0];
+    assert_eq!(event["stage"].as_str(), Some("leg_end"));
+    assert_eq!(event["parent"].as_str(), Some("global"));
+    assert_eq!(event["leg"].as_u64(), Some(1));
+    assert_eq!(event["reads_requested"].as_u64(), Some(3));
+    assert_eq!(event["bar_pct"].as_f64(), Some(5.0));
+    assert_eq!(event["parent_recorded_score"].as_f64(), Some(1_000.0));
+    assert_eq!(event["candidate_screen_score"].as_f64(), Some(400.0));
+    let pairs = event["pairs"].as_array().unwrap();
+    assert_eq!(pairs.len(), 3, "every pair is recorded in the ledger");
+    for pair in pairs {
+        assert_eq!(pair["parent"].as_f64(), Some(1_000.0));
+        assert_eq!(pair["candidate"].as_f64(), Some(400.0));
+        assert_eq!(pair["gain_pct"].as_f64(), Some(60.0));
+    }
+    assert_eq!(event["mean_gain_pct"].as_f64(), Some(60.0));
+    assert_eq!(event["passed"].as_bool(), Some(true));
+    assert_eq!(legs.len(), 1);
+    assert_eq!(legs[0]["improved_incumbent"].as_bool(), Some(true));
+    assert!(legs[0].get("gate_rejected").is_none());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("-> PROMOTE"));
+
+    // Arm 2: a 1% gain passes the upstream single-eval screen but not the 5% bar.
+    let (repo, out) = run_fixed_step_arm(&root.join("reject"), 990, &gate);
+    assert_run_ok(&out);
+    let status = read_status_json(&repo);
+    assert_eq!(status["incumbent_score"].as_f64(), Some(1_000.0));
+    assert!(status["incumbent_leg"].is_null());
+    for kept in ["solver.py", ".nanoflush/best/solver.py"] {
+        assert!(
+            fs::read_to_string(repo.join(kept))
+                .unwrap()
+                .contains("return 1000"),
+            "{kept} must keep the parent"
+        );
+    }
+    let (events, legs) = read_history(&repo);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["pairs"].as_array().unwrap().len(), 3);
+    assert_eq!(events[0]["mean_gain_pct"].as_f64(), Some(1.0));
+    assert_eq!(events[0]["passed"].as_bool(), Some(false));
+    assert_eq!(legs[0]["leg_best_score"].as_f64(), Some(990.0));
+    assert_eq!(legs[0]["improved_incumbent"].as_bool(), Some(false));
+    assert_eq!(legs[0]["improved_island"].as_bool(), Some(false));
+    assert_eq!(legs[0]["gate_rejected"].as_bool(), Some(true));
+    assert_eq!(status["islands"][0]["consecutive_stalls"].as_u64(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("REJECTED by paired gate"));
+
+    // Arm 3: the same 1% step with no fork flags is promoted exactly as upstream does, and the
+    // ledger carries no gate data at all.
+    let (repo, out) = run_fixed_step_arm(&root.join("default"), 990, &[]);
+    assert_run_ok(&out);
+    assert_eq!(
+        read_status_json(&repo)["incumbent_score"].as_f64(),
+        Some(990.0)
+    );
+    let raw = fs::read_to_string(repo.join(".nanoflush/history.jsonl")).unwrap();
+    assert!(!raw.contains("paired_gate") && !raw.contains("gate_rejected"));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("paired gate"));
+
+    // Arm 4: isolated mode gates the island best; the global best is the same file, so the one
+    // verdict covers both replacements. With no --promote-bar any positive mean gain passes.
+    let (repo, out) = run_fixed_step_arm(
+        &root.join("isolated"),
+        990,
+        &["--swarm-mode", "isolated", "--paired-reads", "2"],
+    );
+    assert_run_ok(&out);
+    let status = read_status_json(&repo);
+    assert_eq!(status["incumbent_score"].as_f64(), Some(990.0));
+    assert_eq!(status["islands"][0]["best_score"].as_f64(), Some(990.0));
+    let (events, _) = read_history(&repo);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["parent"].as_str(), Some("island"));
+    assert_eq!(events[0]["bar_pct"].as_f64(), Some(0.0));
+    assert_eq!(events[0]["passed"].as_bool(), Some(true));
+    assert!(
+        fs::read_to_string(repo.join(".nanoflush/islands/island-01/best/solver.py"))
+            .unwrap()
+            .contains("return 990")
+    );
+
+    // Flag validation.
+    for (bad, needle) in [
+        (
+            &["--promote-bar", "2"][..],
+            "--promote-bar requires --paired-reads",
+        ),
+        (
+            &["--paired-reads", "0"][..],
+            "--paired-reads must be at least 1",
+        ),
+        (
+            &["--paired-reads", "2", "--promote-bar", "-1"][..],
+            "non-negative percentage",
+        ),
+    ] {
+        let (_, out) = run_fixed_step_arm(&root.join("bad"), 400, bad);
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(needle),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        drop(remove_tree_force(&root.join("bad")));
+    }
+
+    drop(remove_tree_force(&root));
+}
+
+#[test]
+fn paired_gate_also_guards_live_inflight_seed_promotion() {
+    let root = make_temp_dir("paired-gate-inflight");
+    let repo = stage_sample_repo(&root);
+    let mock_nc = root.join("mock_live_promo.py");
+    let flag_path = root.join("slot0_checkpointed.flag");
+    // Slot 0 stays busy long enough for slot 1 to finish, pass its own gate, and then gate
+    // slot 0's in-flight checkpoint before seeding leg 3 from it.
+    write_executable(&mock_nc, &live_promo_mock_script(&flag_path, 6.0));
+
+    let out = Command::new(env!("CARGO_BIN_EXE_nanoflush"))
+        .args([
+            "--cd",
+            repo.to_str().unwrap(),
+            "--nc",
+            mock_nc.to_str().unwrap(),
+            "--keep",
+            "solver.py",
+            "--eval",
+            "PYTHONPATH=. python3 tests/verify.py",
+            "--min",
+            "--unit",
+            "cycles",
+            "--workers",
+            "2",
+            "--no-referee",
+            "--legs",
+            "3",
+            "--paired-reads",
+            "2",
+            "--promote-bar",
+            "1",
+            "--yes",
+            "Minimize cycles in solver.py",
+        ])
+        .output()
+        .expect("run gated live promotion test");
+    assert_run_ok(&out);
+
+    let st = read_status_json(&repo);
+    assert_eq!(st["incumbent_score"].as_f64(), Some(85.0));
+    let legs = st["completed_legs"].as_array().unwrap();
+    let leg3 = legs.iter().find(|l| l["leg"].as_u64() == Some(3)).unwrap();
+    assert_eq!(leg3["starting_score"].as_f64(), Some(120.0));
+
+    let (events, _) = read_history(&repo);
+    let inflight: Vec<&Value> = events
+        .iter()
+        .filter(|event| event["stage"].as_str() == Some("inflight"))
+        .collect();
+    assert_eq!(inflight.len(), 1, "events: {events:?}");
+    // Slot 1's 500 was promoted first, so the in-flight 120 is read against a snapshot of 500.
+    // (Slot 0 owns island 1; which leg number it drew depends on thread start order.)
+    assert_eq!(inflight[0]["island"].as_u64(), Some(1));
+    assert_eq!(inflight[0]["parent"].as_str(), Some("global"));
+    for pair in inflight[0]["pairs"].as_array().unwrap() {
+        assert_eq!(pair["parent"].as_f64(), Some(500.0));
+        assert_eq!(pair["candidate"].as_f64(), Some(120.0));
+    }
+    assert_eq!(inflight[0]["mean_gain_pct"].as_f64(), Some(76.0));
+    assert_eq!(inflight[0]["passed"].as_bool(), Some(true));
+    // Every promotion in this run went through the gate, two pairs each.
+    assert!(events.len() >= 3);
+    for event in &events {
+        assert_eq!(event["pairs"].as_array().unwrap().len(), 2);
+        assert_eq!(event["passed"].as_bool(), Some(true));
+    }
 
     drop(remove_tree_force(&root));
 }
