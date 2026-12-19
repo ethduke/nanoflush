@@ -20,6 +20,7 @@ fork flag set, behaviour is upstream's.
 | Rules command before promotion | `--rules-cmd CMD` | `eval.rs` `check_rules_clean`; `runner.rs` `run_rules_check`, both promotion sites |
 | One switch per method | `--method fork-and-flush`, `--method swarm-evolve` | `settings.rs` `ForkSettings::expand_presets`; `cli.rs` `fork_settings_from_flags` |
 | Rules recorded and kept across resumes | `--change-rules` | `settings.rs`; `cli.rs` `resolve_fork_settings`; `runner.rs` `RunState::fork_settings` |
+| Evaluator noise measured, not guessed | `--noise-reads N` | `runner.rs` `calibrate_noise`, `NoiseEstimate` |
 | Something noisy to test against | — | `examples/toy-schedule-noisy` |
 
 ## Not built yet
@@ -35,17 +36,25 @@ Each item is meant to stay opt-in and to be testable through the mock-`nanocode`
 - `--eval-budget` is recorded with the other rules and reused on resume. Given alone on a resumed run it changes the budget and keeps every recorded rule (no `--change-rules` needed).
 - Under `--evals-per-leg`, a leg whose only evaluated candidate is its unchanged seed spends no verification read on it.
 
-### 1. Re-baseline the incumbent on the paired mean (follow-on to the gate)
+### 1. Re-read the incumbent itself (rest of the paired-mean work)
 
-The gate decides on paired reads, but the score *recorded* for a promoted candidate is still the
-single harvest read (`complete_assigned_leg` → `guard.state.incumbent_score = score`), and the
-baseline is a single read too (`setup.rs`). Under noise a lucky read becomes the bar the next
-candidate's single read must beat before the gate is even consulted, so true gains get screened
-out more and more often. Options: record the mean of the candidate's `K` reads on promotion, or
-drop the single-read screen when the gate is on and gate every new leg-best. Both make
-`incumbent_score` non-monotone, which touches the stall counters and the score history fed to
-the stretch hint in `runner.rs` `build_slot_assignment`; that is why it was left out of the first
-cut.
+With the gate on, the score recorded for a promoted candidate is now the mean of its `K` paired
+reads (`runner.rs` `promoted_score`), on both promotion paths; `leg_best_score` in the leg record
+stays the single screen read. What is left:
+
+- **The baseline is still one read** (`setup.rs`), so until the first promotion the single-eval
+  screen compares against one read. `--noise-reads` measures the spread but does not replace the
+  recorded score with the mean.
+- **The single-eval screen is still there.** A candidate must beat the recorded score on one read
+  before the gate is consulted; with the recorded score now a mean this is roughly a coin flip
+  for a no-change candidate, and a small true gain can still lose it. A screen that allows for
+  the measured noise is the next step.
+- **`incumbent_score` is no longer monotone under the gate**: a promoted candidate's mean can be
+  worse than the lucky single read it replaces. The stall counters treat any promotion as
+  progress, but the score history fed to the stretch hint (`build_slot_assignment`) can now go
+  the wrong way; use `--no-hint` with the gate on a noisy evaluator.
+- **The final comparison between arms** still needs both bests re-read the same number of times;
+  `nanoflush eval --best` gives one read.
 
 ### Known limits of the archive, merge legs and verifier
 
@@ -56,7 +65,9 @@ cut.
   passes it, so the second parent is the best single-read candidate of another mechanism.
 - **Merge scheduling is a fixed period** (`leg % M == 0`); it does not look at stalls.
 - **The archive is never pruned**, and the digest is rebuilt from the whole file at every leg start.
-- **The verifier sees whole files, not a diff**, truncated at 6,000 characters per file.
+- **The verifier sees a line diff** of each kept file against the incumbent (3 lines of context),
+  the candidate in full when it is under 6,000 characters, and the `--rules-cmd` text when set;
+  40,000 characters in all. A call that returns no reply is tried once more; a reply is final.
 - **The verifier is tested on the end-of-leg path only.** The in-flight promotion path calls the
   same function but has no test of its own with `--verifier`.
 
@@ -76,6 +87,10 @@ cut.
 - **`--rules-cmd` must pass on the current best** before any leg starts; otherwise the run stops
   with a usage error. This catches a mistyped command, which would look like a violation on
   every leg. The worker is still not told that a rules command exists.
+- **`--noise-reads` changes no decision.** It records the spread of `N` reads of the current best
+  and, with the gate on, prints the chance that a no-change candidate clears it (normal
+  approximation, given that the candidate reached the gate). Choosing `K` and the bar from it is
+  left to the operator; the presets ignore it. Its reads are not counted against `--eval-budget`.
 - **Gate refusals are remembered** in `state.json` (`refused_pairs`: candidate and incumbent
   fingerprints). The same candidate is not read against the same incumbent again, at leg end,
   mid-leg or as a copy handed in by a later leg. A refusal counts only when all reads came back
