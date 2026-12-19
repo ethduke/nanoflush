@@ -32,7 +32,8 @@ Each item is meant to stay opt-in and to be testable through the mock-`nanocode`
 - `--eval-budget` counts invocations, not evaluator seconds. An evaluator with very uneven run time still makes arms unequal in wall-clock.
 - A gate round beyond the first in one leg (the incumbent moved while the reads ran) and a second harvest source are paid from the free part of the budget; when none is left the candidate is not promoted.
 - An in-flight seed promotion is skipped, not queued, when the free budget cannot pay for it; the owning leg's reservation still covers the candidate at leg end.
-- The fork flags are not persisted (see "Persist the fork flags"), so a resumed run must repeat `--eval-budget`; `evals_used` itself is persisted.
+- `--eval-budget` is recorded with the other rules and reused on resume. Given alone on a resumed run it changes the budget and keeps every recorded rule (no `--change-rules` needed).
+- Under `--evals-per-leg`, a leg whose only evaluated candidate is its unchanged seed spends no verification read on it.
 
 ### 1. Re-baseline the incumbent on the paired mean (follow-on to the gate)
 
@@ -69,7 +70,20 @@ cut.
 - **`--rules-cmd` is not an evaluation**: it is not counted against `--eval-budget`, and it shares
   the evaluator's timeout.
 - **Changing rules mid-run is all-or-nothing.** `--change-rules` replaces the whole recorded set
-  with what the flags say; a rule not repeated is switched off.
+  with what the flags say; a rule not repeated is switched off. Every change (also a new
+  `--eval-budget`) is appended to `history.jsonl` as an `"event": "rules_changed"` line with
+  `after_leg`, `from` and `to`.
+- **`--rules-cmd` must pass on the current best** before any leg starts; otherwise the run stops
+  with a usage error. This catches a mistyped command, which would look like a violation on
+  every leg. The worker is still not told that a rules command exists.
+- **Gate refusals are remembered** in `state.json` (`refused_pairs`: candidate and incumbent
+  fingerprints). The same candidate is not read against the same incumbent again, at leg end,
+  mid-leg or as a copy handed in by a later leg. A refusal counts only when all reads came back
+  and the verifier, if on, answered; a failed verifier call is not remembered.
+- **A merge leg's second parent** is never a candidate the rules command refused, nor a former
+  incumbent. A candidate the paired gate refused is still eligible: it is valid but unproven.
+- **Archive verdicts** now come from both promotion paths and keep `gate_rejected` and
+  `rules_rejected` apart. The digest still ranks mechanisms by their best single worker read.
 - **A fixed-budget leg whose worker never evaluates** is resumed until the leg timeout or its
   cost cap, because only evaluations or minutes end such a leg. Found while writing the preset
   test; pair `--evals-per-leg` with `--leg-minutes` on real runs.
