@@ -97,8 +97,53 @@ pub(crate) fn evaluate_clean(
     scratch_parent: &Path,
     timeout_secs: u64,
 ) -> Result<EvalOutcome> {
+    with_clean_tree(
+        base_snapshot,
+        candidate_source,
+        keep,
+        scratch_parent,
+        |verify_dir, tmp_dir| run_eval_command(verify_dir, tmp_dir, eval_command, timeout_secs),
+    )
+}
+
+/// `--rules-cmd`: runs `rules_command` in a fresh checkout with the candidate overlaid, exactly
+/// as an evaluation is staged. `Ok(())` when it exits `0`; otherwise the reason (exit status or
+/// timeout, with the tail of its output).
+pub(crate) fn check_rules_clean(
+    base_snapshot: &Path,
+    candidate_source: &Path,
+    keep: &[String],
+    rules_command: &str,
+    scratch_parent: &Path,
+    timeout_secs: u64,
+) -> std::result::Result<(), String> {
+    with_clean_tree(
+        base_snapshot,
+        candidate_source,
+        keep,
+        scratch_parent,
+        |verify_dir, tmp_dir| run_shell_command(verify_dir, tmp_dir, rules_command, timeout_secs),
+    )
+    .map(|_| ())
+    .map_err(|err| match err {
+        Error::EvalFailed { code, detail } => match code {
+            Some(code) => format!("exit status {code}: {}", detail.trim()),
+            None => detail.trim().to_owned(),
+        },
+        other => other.to_string(),
+    })
+}
+
+/// Stages a fresh copy of the base snapshot with the candidate's submission files overlaid, runs
+/// `run` on it (tree directory, private temp directory) and removes both afterwards.
+fn with_clean_tree<T>(
+    base_snapshot: &Path,
+    candidate_source: &Path,
+    keep: &[String],
+    scratch_parent: &Path,
+    run: impl FnOnce(&Path, &Path) -> Result<T>,
+) -> Result<T> {
     assert_ne!(keep.len(), 0);
-    assert!(timeout_secs >= 1);
     fs::create_dir_all(scratch_parent)
         .map_err(|err| Error::io("create verify scratch parent", scratch_parent, err))?;
     let seq = VERIFY_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -123,7 +168,7 @@ pub(crate) fn evaluate_clean(
         drop(remove_tree_force(&eval_tmp_dir));
         return Err(err);
     }
-    let run_result = run_eval_command(&verify_dir, &eval_tmp_dir, eval_command, timeout_secs);
+    let run_result = run(&verify_dir, &eval_tmp_dir);
     drop(remove_tree_force(&verify_dir));
     drop(remove_tree_force(&eval_tmp_dir));
     run_result
@@ -229,10 +274,33 @@ fn run_eval_command(
     eval_command: &str,
     timeout_secs: u64,
 ) -> Result<EvalOutcome> {
+    let (stdout, tail, started) =
+        run_shell_command(verify_dir, eval_tmp_dir, eval_command, timeout_secs)?;
+    let score = parse_score(&stdout).ok_or_else(|| Error::EvalFailed {
+        code: Some(0),
+        detail: format!("evaluator exited 0 but printed no finite numeric score\n{tail}"),
+    })?;
+    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    Ok(EvalOutcome {
+        score,
+        duration_ms,
+        output_tail: tail,
+    })
+}
+
+/// Runs `shell_command` in `verify_dir` and returns its stdout, the tail of its combined output
+/// and its start time. A non-zero exit or a timeout is an [`Error::EvalFailed`].
+fn run_shell_command(
+    verify_dir: &Path,
+    eval_tmp_dir: &Path,
+    shell_command: &str,
+    timeout_secs: u64,
+) -> Result<(String, String, Instant)> {
+    assert!(timeout_secs >= 1);
     let mut command = Command::new("/bin/sh");
     command
         .arg("-c")
-        .arg(eval_command)
+        .arg(shell_command)
         .current_dir(verify_dir)
         .env("NANOCLIMB_VERIFY", "1")
         .env("NC_CLIMB_VERIFY", "1")
@@ -268,16 +336,7 @@ fn run_eval_command(
             detail: tail,
         });
     }
-    let score = parse_score(&stdout).ok_or_else(|| Error::EvalFailed {
-        code: Some(0),
-        detail: format!("evaluator exited 0 but printed no finite numeric score\n{tail}"),
-    })?;
-    let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    Ok(EvalOutcome {
-        score,
-        duration_ms,
-        output_tail: tail,
-    })
+    Ok((stdout, tail, started))
 }
 
 fn wait_with_deadline(

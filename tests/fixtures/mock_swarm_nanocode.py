@@ -3,7 +3,8 @@
 
 `NANOFLUSH_TEST_DUMP`     directory where each worker turn records what it saw.
 `NANOFLUSH_TEST_SCRIPT`   JSON list with one entry per leg; each entry is a list of steps:
-    {"cycles": 900, "mech": "label", "answer": 42}   write a candidate and evaluate it
+    {"cycles": 900, "mech": "label", "answer": 42,   write a candidate and evaluate it
+     "note": "text"}                                 ("note" becomes its first comment line)
     {"merge_minus": 100, "mech": "label"}            candidate = best of seed and
                                                      kit/merge_parent, minus 100 cycles
 `NANOFLUSH_TEST_VERIFIER` reply of the adversarial verifier: keep | kill | garbage | fail
@@ -78,6 +79,7 @@ for step in steps:
     else:
         cycles = step["cycles"]
     open("solver.py", "w").write(
+        f"# {step.get('note', 'candidate')}\n"
         f"def answer():\n    return {step.get('answer', 42)}\n\ndef cycles():\n    return {cycles}\n"
     )
     cmd = ["nanoclimb-eval"]

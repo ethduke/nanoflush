@@ -104,6 +104,8 @@ options:
       --no-hint                    [nanoflush] never give a leg a numeric stretch target (skips the stretch-hint model call)
       --paired-reads K             [nanoflush] promotion gate: before a candidate replaces the global or island best, evaluate
                                    parent and candidate back to back K times in fresh trees (default: off = single-eval greedy)
+      --rules-cmd CMD              [nanoflush] shell command that must exit 0 on a candidate (run in a fresh checkout, like an evaluation)
+                                   before it can be promoted; checked before the paired gate
       --verifier                   [nanoflush] with --paired-reads: a candidate that passed the paired reads is also shown to an adversarial
                                    model call that argues the gain is not real; anything but an explicit keep discards the candidate
       --promote-bar PERCENT        [nanoflush] with --paired-reads: promote only if the mean paired gain is > 0 and >= PERCENT (default: 0)
@@ -404,6 +406,7 @@ const fn common_allowed_flags() -> &'static [&'static str] {
         "leg-minutes",
         "eval-budget",
         "merge-every",
+        "rules-cmd",
     ]
 }
 
@@ -692,6 +695,13 @@ fn execute_legs(
             "cannot set both --no-hint and --hint-first-leg".to_owned(),
         ));
     }
+    let rules_cmd = parsed.one("rules-cmd")?;
+    if rules_cmd
+        .as_deref()
+        .is_some_and(|cmd| cmd.trim().is_empty())
+    {
+        return Err(Error::Usage("--rules-cmd must not be empty".to_owned()));
+    }
     let kit_dir = parsed
         .one("kit")?
         .map(|raw| {
@@ -730,6 +740,7 @@ fn execute_legs(
                 merge_every,
                 verifier: parsed.flag("verifier"),
             },
+            rules_cmd: rules_cmd.as_deref(),
         },
         plan,
         state,

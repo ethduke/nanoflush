@@ -2534,7 +2534,15 @@ fn read_history(repo: &Path) -> (Vec<Value>, Vec<Value>) {
         .collect();
     lines
         .into_iter()
+        .filter(|line| line["event"].as_str() != Some("rules_check"))
         .partition(|line| line["event"].as_str() == Some("paired_gate"))
+}
+
+fn read_rules_events(repo: &Path) -> Vec<Value> {
+    read_json_lines(&repo.join(".nanoflush/history.jsonl"))
+        .into_iter()
+        .filter(|line| line["event"].as_str() == Some("rules_check"))
+        .collect()
 }
 
 fn assert_run_ok(out: &std::process::Output) {
@@ -3764,6 +3772,103 @@ fn verifier_needs_an_explicit_keep_and_kills_by_default() {
     let (_, _, out) = run_swarm_arm(&root.join("bad"), VERIFIER_SCRIPT, "keep", &["--verifier"]);
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("--verifier requires --paired-reads"));
+
+    drop(remove_tree_force(&root));
+}
+
+const RULES_SCRIPT: &str = r#"[
+  [{"cycles": 900, "mech": "banned trick", "note": "BANNED_IMPORT"}],
+  [{"cycles": 950, "mech": "clean"}]
+]"#;
+const RULES_CMD: &str = "! grep -q BANNED_IMPORT solver.py";
+
+#[test]
+fn rules_cmd_must_exit_zero_before_a_candidate_is_promoted() {
+    let root = make_temp_dir("rules-cmd");
+
+    // Without the flag the banned candidate is promoted.
+    let (repo, _, out) = run_swarm_arm(
+        &root.join("default"),
+        RULES_SCRIPT,
+        "keep",
+        &["--legs", "2"],
+    );
+    assert_run_ok(&out);
+    assert_eq!(
+        read_status_json(&repo)["incumbent_score"].as_f64(),
+        Some(900.0)
+    );
+    assert!(read_rules_events(&repo).is_empty());
+    let (_, legs) = read_history(&repo);
+    assert!(legs[0].get("rules_rejected").is_none());
+
+    // With it, leg 1's candidate is refused before any paired read, and leg 2's clean one passes.
+    let (repo, _, out) = run_swarm_arm(
+        &root.join("rules"),
+        RULES_SCRIPT,
+        "keep",
+        &[
+            "--legs",
+            "2",
+            "--rules-cmd",
+            RULES_CMD,
+            "--paired-reads",
+            "2",
+            "--archive",
+        ],
+    );
+    assert_run_ok(&out);
+    let (gates, legs) = read_history(&repo);
+    let rules = read_rules_events(&repo);
+    assert_eq!(rules.len(), 2);
+    assert_eq!(rules[0]["leg"].as_u64(), Some(1));
+    assert_eq!(rules[0]["stage"].as_str(), Some("leg_end"));
+    assert_eq!(rules[0]["candidate_score"].as_f64(), Some(900.0));
+    assert_eq!(rules[0]["passed"].as_bool(), Some(false));
+    assert!(
+        rules[0]["detail"]
+            .as_str()
+            .unwrap()
+            .starts_with("exit status 1"),
+        "{}",
+        rules[0]
+    );
+    assert_eq!(rules[1]["passed"].as_bool(), Some(true));
+    assert!(rules[1].get("detail").is_none());
+    assert_eq!(legs[0]["rules_rejected"].as_bool(), Some(true));
+    assert_eq!(legs[0]["improved_incumbent"].as_bool(), Some(false));
+    assert_eq!(legs[0]["incumbent_after"].as_f64(), Some(1000.0));
+    assert!(legs[1].get("rules_rejected").is_none());
+    assert_eq!(legs[1]["improved_incumbent"].as_bool(), Some(true));
+    assert_eq!(
+        gates.len(),
+        1,
+        "the refused candidate never reaches the paired gate"
+    );
+    assert_eq!(gates[0]["leg"].as_u64(), Some(2));
+    assert_eq!(
+        read_status_json(&repo)["incumbent_score"].as_f64(),
+        Some(950.0)
+    );
+    assert!(String::from_utf8_lossy(&out.stderr).contains("REJECTED by rules command"));
+    let archive = read_json_lines(&repo.join(".nanoflush/archive.jsonl"));
+    let verdict = archive
+        .iter()
+        .find(|rec| rec["event"] == "verdict")
+        .unwrap();
+    assert_eq!(verdict["promoted"].as_bool(), Some(false));
+    assert_eq!(verdict["gate_rejected"].as_bool(), Some(true));
+    // The rules command is not an evaluation: 2 worker reads, 2 verification reads, 4 gate reads.
+    assert_eq!(read_status_json(&repo)["evals_used"].as_u64(), Some(8));
+
+    let (_, _, out) = run_swarm_arm(
+        &root.join("bad"),
+        RULES_SCRIPT,
+        "keep",
+        &["--rules-cmd", " "],
+    );
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--rules-cmd must not be empty"));
 
     drop(remove_tree_force(&root));
 }

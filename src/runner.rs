@@ -22,7 +22,7 @@ use crate::{
     eval::{
         EVAL_STOP_NONE, EVAL_STOP_RUN, EvalMeter, LegEvalControl, PairedEvalRequest, PairedRead,
         PoolEvalLogger, SavedScore, WorkerEvalServer, WorkerEvalSpec, acquire_leg_checkpoint_lock,
-        current_unix_ms, evaluate_clean, evaluate_paired,
+        check_rules_clean, current_unix_ms, evaluate_clean, evaluate_paired, tail_chars,
     },
     plan::{HintTier, Plan, SwarmMode, TargetChoice, format_score, select_hint_tier},
     referee::{
@@ -62,6 +62,10 @@ Continue working to improve the verified score further, and run `nanoclimb-eval`
 a new candidate to test and checkpoint.";
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "a ledger row: each flag is an independent fact about the leg"
+)]
 pub struct LegRecord {
     pub leg: u32,
     pub island: u32,
@@ -92,6 +96,9 @@ pub struct LegRecord {
     /// candidate even though its single verified score beat the incumbent (absent otherwise).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub gate_rejected: bool,
+    /// `true` when `--rules-cmd` refused this leg's best candidate.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rules_rejected: bool,
     /// Evaluations the worker was granted in this leg, valid or not (recorded only when
     /// `--evals-per-leg` or `--leg-minutes` is set).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -225,6 +232,24 @@ pub(crate) struct RunOptions<'a> {
     pub(crate) eval_meter: Arc<EvalMeter>,
     /// The archive / merge / verifier rules.
     pub(crate) swarm: SwarmRules,
+    /// `--rules-cmd CMD`: shell command that must exit `0` on a candidate before it is promoted.
+    pub(crate) rules_cmd: Option<&'a str>,
+}
+
+/// One `--rules-cmd` check, appended to `history.jsonl`.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct RulesCheckEvent {
+    pub event: String,
+    pub unix_ms: u64,
+    pub leg: u32,
+    pub island: u32,
+    /// `"leg_end"` or `"inflight"`, as for the paired gate.
+    pub stage: String,
+    pub candidate_score: f64,
+    pub passed: bool,
+    /// Why the command failed (exit status or timeout, with the tail of its output).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 /// The opt-in rules that work on the population of candidates rather than on one leg.
@@ -886,6 +911,34 @@ fn verify_and_promote_inflight_candidates(
             continue;
         };
 
+        // Rules command (opt-in): checked before the paired gate because it is cheaper.
+        if let Some(rules_cmd) = opts.rules_cmd {
+            let still_better = {
+                let guard = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                plan.direction
+                    .is_better(verified.score, guard.state.incumbent_score)
+            };
+            if !still_better
+                || !run_rules_check(
+                    opts,
+                    plan,
+                    rules_cmd,
+                    (
+                        cand.inflight_leg,
+                        u32::try_from(cand.owner_slot + 1).unwrap_or(u32::MAX),
+                        "inflight",
+                    ),
+                    (&cand.stage_dir, verified.score),
+                    log_lock,
+                )
+            {
+                drop(remove_tree_force(&cand.stage_dir));
+                continue;
+            }
+        }
+
         // Paired-read gate (opt-in): the candidate must beat a snapshot of the current global
         // best over K back-to-back reads, and that global best must still be the incumbent when
         // the reads finish.
@@ -1370,9 +1423,43 @@ fn complete_assigned_leg(
 
     // Paired-read gate (opt-in). The reads run with the pool unlocked; the loop re-checks under
     // the lock afterwards so a verdict is only ever applied to the incumbent it was read against.
+    // Rules command (opt-in): runs before the paired gate, with the pool unlocked, on a candidate
+    // that the upstream single-score screen would promote somewhere.
+    let mut rules_ok = true;
+    if let (Some(rules_cmd), Ok(executed)) = (opts.rules_cmd, leg_res.as_ref())
+        && let Some((score, winner_dir, winner_hash)) = executed.verified_best.as_ref()
+    {
+        let isl = &guard.state.islands[assignment.island_idx];
+        let wants_global = plan
+            .direction
+            .is_better(*score, guard.state.incumbent_score)
+            && guard.global_best_hash != *winner_hash;
+        let wants_island = opts.swarm_mode == SwarmMode::Isolated
+            && plan.direction.is_better(*score, isl.best_score)
+            && isl.best_hash != *winner_hash;
+        if wants_global || wants_island {
+            drop(guard);
+            rules_ok = run_rules_check(
+                opts,
+                plan,
+                rules_cmd,
+                (
+                    assignment.leg_number,
+                    u32::try_from(assignment.island_idx + 1).unwrap_or(u32::MAX),
+                    "leg_end",
+                ),
+                (winner_dir, *score),
+                log_lock,
+            );
+            guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+
     let mut gate_verdicts: Vec<GateVerdict> = Vec::new();
     let mut verifier_spent = NanoUsd::ZERO;
-    if let (Some(gate), Ok(executed)) = (opts.paired_gate, leg_res.as_ref())
+    if let (Some(gate), Ok(executed), true) = (opts.paired_gate, leg_res.as_ref(), rules_ok)
         && let Some((score, winner_dir, winner_hash)) = executed.verified_best.as_ref()
     {
         while gate_verdicts.len() < MAX_GATE_ROUNDS_PER_LEG {
@@ -1492,7 +1579,7 @@ fn complete_assigned_leg(
         };
         let beats_global = plan.direction.is_better(score, guard.state.incumbent_score);
         let global_gate_ok =
-            gate_allows(gate_on, &gate_verdicts, guard.global_best_hash, winner_hash);
+            rules_ok && gate_allows(gate_on, &gate_verdicts, guard.global_best_hash, winner_hash);
         // Greedy island slots are bookkeeping only (legs seed from the global best), so under the
         // gate they follow the global verdict; isolated islands are gated against their own best.
         let island_gate_ok = match opts.swarm_mode {
@@ -1503,7 +1590,7 @@ fn complete_assigned_leg(
                 guard.state.islands[slot_idx].best_hash,
                 winner_hash,
             ),
-        };
+        } && rules_ok;
         if (island_eligible && plan.direction.is_better(score, island_prev) && island_gate_ok)
             || already_credited_island
         {
@@ -1594,6 +1681,7 @@ fn complete_assigned_leg(
         gate_rejected: gate_verdicts.iter().any(|verdict| !verdict.passed)
             && !improved_island
             && !improved_global,
+        rules_rejected: !rules_ok,
     };
 
     guard.state.completed_legs.push(record.clone());
@@ -1618,7 +1706,7 @@ fn complete_assigned_leg(
             hash,
             score,
             record.improved_island || record.improved_incumbent,
-            record.gate_rejected,
+            record.gate_rejected || record.rules_rejected,
         );
     }
 
@@ -1817,6 +1905,54 @@ fn run_paired_gate(
     (passed, verifier_cost)
 }
 
+/// Runs `--rules-cmd` on one candidate in a fresh tree, appends the result to `history.jsonl`,
+/// logs a refusal, and returns whether the candidate may go on to the paired gate / promotion.
+fn run_rules_check(
+    opts: &RunOptions<'_>,
+    plan: &Plan,
+    rules_cmd: &str,
+    (leg, island, stage): (u32, u32, &'static str),
+    (candidate_dir, candidate_score): (&Path, f64),
+    log_lock: &Arc<Mutex<()>>,
+) -> bool {
+    let scratch = opts
+        .state_dir
+        .join("scratch")
+        .join(format!("rules-check-{leg:04}-{stage}"));
+    let result = check_rules_clean(
+        &opts.state_dir.join("base"),
+        candidate_dir,
+        &plan.keep,
+        rules_cmd,
+        &scratch,
+        plan.eval_timeout_secs,
+    );
+    drop(remove_tree_force(&scratch));
+    let event = RulesCheckEvent {
+        event: "rules_check".to_owned(),
+        unix_ms: current_unix_ms(),
+        leg,
+        island,
+        stage: stage.to_owned(),
+        candidate_score,
+        passed: result.is_ok(),
+        detail: result.err().map(|detail| tail_chars(&detail, 400)),
+    };
+    let _lguard = log_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    drop(append_history_line(opts.state_dir, &event));
+    if let Some(detail) = event.detail.as_deref() {
+        let mut stderr = std::io::stderr();
+        drop(writeln!(
+            stderr,
+            "nanoflush: rules check · leg {leg:02} (island {island:02}, {stage}) -> REJECT · {}",
+            detail.lines().next().unwrap_or_default(),
+        ));
+    }
+    event.passed
+}
+
 fn append_history_record(state_dir: &Path, record: &LegRecord) -> Result<()> {
     append_history_line(state_dir, record)
 }
@@ -1845,6 +1981,12 @@ fn log_leg_done(plan: &Plan, record: &LegRecord, incumbent_now: f64) {
         (Some(score), false, true) => format!(
             "NEW ISLAND BEST {}{unit} (global stays {})",
             format_score(score),
+            format_score(incumbent_now)
+        ),
+        (Some(score), false, false) if record.rules_rejected => format!(
+            "leg best {}{unit} REJECTED by rules command (island stays {}, global {})",
+            format_score(score),
+            format_score(record.island_best_after),
             format_score(incumbent_now)
         ),
         (Some(score), false, false) if record.gate_rejected => format!(
