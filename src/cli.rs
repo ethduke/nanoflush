@@ -19,6 +19,7 @@ use crate::{
         LegBudget, PairedGate, RunOptions, RunState, SwarmRules, default_base_threshold,
         load_or_init_state, run_research_loop, unit_pad,
     },
+    settings::ForkSettings,
     setup::{SetupOptions, initialize_research_plan, load_plan},
     workspace::write_json_atomic,
 };
@@ -104,6 +105,11 @@ options:
       --no-hint                    [nanoflush] never give a leg a numeric stretch target (skips the stretch-hint model call)
       --paired-reads K             [nanoflush] promotion gate: before a candidate replaces the global or island best, evaluate
                                    parent and candidate back to back K times in fresh trees (default: off = single-eval greedy)
+      --method NAME                [nanoflush] switch on a whole method at once; repeat or comma-separate for both. A number set by its own
+                                   flag wins over the preset's default.
+                                     fork-and-flush  needs --kit; --no-hint, --evals-per-leg 8 (unless a leg budget is given),
+                                                     --paired-reads 4, --promote-bar 1
+                                     swarm-evolve    --archive, --merge-every 3, --paired-reads 4, --promote-bar 1, --verifier
       --rules-cmd CMD              [nanoflush] shell command that must exit 0 on a candidate (run in a fresh checkout, like an evaluation)
                                    before it can be promoted; checked before the paired gate
       --verifier                   [nanoflush] with --paired-reads: a candidate that passed the paired reads is also shown to an adversarial
@@ -407,6 +413,7 @@ const fn common_allowed_flags() -> &'static [&'static str] {
         "eval-budget",
         "merge-every",
         "rules-cmd",
+        "method",
     ]
 }
 
@@ -661,8 +668,17 @@ fn execute_legs(
     if leg_timeout_secs == 0 {
         return Err(Error::Usage("--leg-timeout must be >= 1".to_owned()));
     }
-    let leg_budget = parse_leg_budget(parsed)?;
-    if let Some(minutes) = leg_budget.and_then(|budget| budget.minutes) {
+    let settings = resolve_fork_settings(parsed)?;
+    if !settings.is_upstream() {
+        writeln!(err_out, "nanoflush: rules · {}", settings.describe())
+            .map_err(|err| Error::io("write rules summary", Path::new("stderr"), err))?;
+    }
+    let leg_budget = (settings.evals_per_leg.is_some() || settings.leg_minutes.is_some())
+        .then_some(LegBudget {
+            evals: settings.evals_per_leg,
+            minutes: settings.leg_minutes,
+        });
+    if let Some(minutes) = settings.leg_minutes {
         if parsed.one("leg-timeout")?.is_some() {
             return Err(Error::Usage(
                 "cannot set both --leg-minutes and --leg-timeout".to_owned(),
@@ -670,44 +686,17 @@ fn execute_legs(
         }
         leg_timeout_secs = minutes_to_whole_secs(minutes);
     }
-    let eval_budget = parsed.parse_opt_u64("eval-budget")?;
-    if eval_budget == Some(0) {
-        return Err(Error::Usage("--eval-budget must be at least 1".to_owned()));
-    }
-    let eval_meter = std::sync::Arc::new(EvalMeter::new(eval_budget, state.evals_used));
-    let merge_every = parsed.parse_u32("merge-every")?;
-    if merge_every == Some(0) {
-        return Err(Error::Usage("--merge-every must be at least 1".to_owned()));
-    }
-    if merge_every.is_some() && !parsed.flag("archive") {
-        return Err(Error::Usage(
-            "--merge-every requires --archive (merge parents come from the archive)".to_owned(),
-        ));
-    }
-    let paired_gate = parse_paired_gate(parsed)?;
-    if parsed.flag("verifier") && paired_gate.is_none() {
-        return Err(Error::Usage(
-            "--verifier requires --paired-reads K (it judges the paired reads)".to_owned(),
-        ));
-    }
-    if parsed.flag("no-hint") && parsed.flag("hint-first-leg") {
+    let eval_meter = std::sync::Arc::new(EvalMeter::new(settings.eval_budget, state.evals_used));
+    let paired_gate = settings.paired_reads.map(|reads| PairedGate {
+        reads,
+        bar_pct: settings.promote_bar_pct.unwrap_or(0.0),
+    });
+    if settings.no_hint && parsed.flag("hint-first-leg") {
         return Err(Error::Usage(
             "cannot set both --no-hint and --hint-first-leg".to_owned(),
         ));
     }
-    let rules_cmd = parsed.one("rules-cmd")?;
-    if rules_cmd
-        .as_deref()
-        .is_some_and(|cmd| cmd.trim().is_empty())
-    {
-        return Err(Error::Usage("--rules-cmd must not be empty".to_owned()));
-    }
-    let kit_dir = parsed
-        .one("kit")?
-        .map(|raw| {
-            fs::canonicalize(&raw).map_err(|err| Error::io("resolve --kit directory", &raw, err))
-        })
-        .transpose()?;
+    let kit_dir = settings.kit.as_deref().map(PathBuf::from);
 
     run_research_loop(
         &RunOptions {
@@ -732,15 +721,15 @@ fn execute_legs(
             apply_to_workspace: !parsed.flag("no-apply"),
             kit_dir: kit_dir.as_deref(),
             paired_gate,
-            no_hint: parsed.flag("no-hint"),
+            no_hint: settings.no_hint,
             leg_budget,
             eval_meter,
             swarm: SwarmRules {
-                archive: parsed.flag("archive"),
-                merge_every,
-                verifier: parsed.flag("verifier"),
+                archive: settings.archive,
+                merge_every: settings.merge_every,
+                verifier: settings.verifier,
             },
-            rules_cmd: rules_cmd.as_deref(),
+            rules_cmd: settings.rules_cmd.as_deref(),
         },
         plan,
         state,
@@ -748,14 +737,16 @@ fn execute_legs(
     )
 }
 
-fn parse_leg_budget(parsed: &ParsedArgs) -> Result<Option<LegBudget>> {
-    let evals = parsed.parse_u32("evals-per-leg")?;
-    if evals == Some(0) {
+/// Reads every fork flag into one [`ForkSettings`], checking each value on its own. Presets are
+/// not expanded here.
+fn fork_settings_from_flags(parsed: &ParsedArgs) -> Result<ForkSettings> {
+    let evals_per_leg = parsed.parse_u32("evals-per-leg")?;
+    if evals_per_leg == Some(0) {
         return Err(Error::Usage(
             "--evals-per-leg must be at least 1".to_owned(),
         ));
     }
-    let minutes = match parsed.one("leg-minutes")? {
+    let leg_minutes = match parsed.one("leg-minutes")? {
         None => None,
         Some(raw) => match raw.trim().parse::<f64>() {
             Ok(val) if val.is_finite() && val > 0.0 && val <= 100_000.0 => Some(val),
@@ -766,7 +757,68 @@ fn parse_leg_budget(parsed: &ParsedArgs) -> Result<Option<LegBudget>> {
             }
         },
     };
-    Ok((evals.is_some() || minutes.is_some()).then_some(LegBudget { evals, minutes }))
+    let paired_reads = parsed.parse_u32("paired-reads")?;
+    if paired_reads == Some(0) {
+        return Err(Error::Usage(
+            "--paired-reads must be at least 1 (omit the flag to disable the gate)".to_owned(),
+        ));
+    }
+    let promote_bar_pct = match parsed.one("promote-bar")? {
+        None => None,
+        Some(raw) => match raw.trim().trim_end_matches('%').parse::<f64>() {
+            Ok(val) if val.is_finite() && val >= 0.0 => Some(val),
+            _ => {
+                return Err(Error::Usage(format!(
+                    "--promote-bar must be a non-negative percentage, got {raw:?}"
+                )));
+            }
+        },
+    };
+    let eval_budget = parsed.parse_opt_u64("eval-budget")?;
+    if eval_budget == Some(0) {
+        return Err(Error::Usage("--eval-budget must be at least 1".to_owned()));
+    }
+    let merge_every = parsed.parse_u32("merge-every")?;
+    if merge_every == Some(0) {
+        return Err(Error::Usage("--merge-every must be at least 1".to_owned()));
+    }
+    let rules_cmd = parsed.one("rules-cmd")?;
+    if rules_cmd
+        .as_deref()
+        .is_some_and(|cmd| cmd.trim().is_empty())
+    {
+        return Err(Error::Usage("--rules-cmd must not be empty".to_owned()));
+    }
+    let kit = parsed
+        .one("kit")?
+        .map(|raw| {
+            fs::canonicalize(&raw)
+                .map(|path| path.to_string_lossy().into_owned())
+                .map_err(|err| Error::io("resolve --kit directory", &raw, err))
+        })
+        .transpose()?;
+    Ok(ForkSettings {
+        methods: ForkSettings::parse_methods(&parsed.many("method"))?,
+        kit,
+        paired_reads,
+        promote_bar_pct,
+        verifier: parsed.flag("verifier"),
+        archive: parsed.flag("archive"),
+        merge_every,
+        evals_per_leg,
+        leg_minutes,
+        eval_budget,
+        no_hint: parsed.flag("no-hint"),
+        rules_cmd,
+    })
+}
+
+/// Works out the rules of this run: the flags, with `--method` presets expanded and checked.
+fn resolve_fork_settings(parsed: &ParsedArgs) -> Result<ForkSettings> {
+    let mut settings = fork_settings_from_flags(parsed)?;
+    settings.expand_presets()?;
+    settings.validate()?;
+    Ok(settings)
 }
 
 /// Rounds a validated `--leg-minutes` value up to whole seconds (at least one).
@@ -774,39 +826,6 @@ fn minutes_to_whole_secs(minutes: f64) -> u64 {
     std::time::Duration::try_from_secs_f64(minutes * 60.0).map_or(1, |dur| {
         (dur.as_secs() + u64::from(dur.subsec_nanos() > 0)).max(1)
     })
-}
-
-fn parse_paired_gate(parsed: &ParsedArgs) -> Result<Option<PairedGate>> {
-    let reads = parsed.parse_u32("paired-reads")?;
-    let bar_raw = parsed.one("promote-bar")?;
-    let Some(reads) = reads else {
-        if bar_raw.is_some() {
-            return Err(Error::Usage(
-                "--promote-bar requires --paired-reads K".to_owned(),
-            ));
-        }
-        return Ok(None);
-    };
-    if reads == 0 {
-        return Err(Error::Usage(
-            "--paired-reads must be at least 1 (omit the flag to disable the gate)".to_owned(),
-        ));
-    }
-    let bar_pct = match bar_raw {
-        None => 0.0,
-        Some(raw) => {
-            let cleaned = raw.trim().trim_end_matches('%');
-            match cleaned.parse::<f64>() {
-                Ok(val) if val.is_finite() && val >= 0.0 => val,
-                _ => {
-                    return Err(Error::Usage(format!(
-                        "--promote-bar must be a non-negative percentage, got {raw:?}"
-                    )));
-                }
-            }
-        }
-    };
-    Ok(Some(PairedGate { reads, bar_pct }))
 }
 
 fn parse_positive_usd(flag_name: &str, raw: &str) -> Result<NanoUsd> {

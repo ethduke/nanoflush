@@ -3872,3 +3872,157 @@ fn rules_cmd_must_exit_zero_before_a_candidate_is_promoted() {
 
     drop(remove_tree_force(&root));
 }
+
+#[test]
+fn method_presets_switch_on_their_bundle_and_explicit_numbers_win() {
+    let root = make_temp_dir("method");
+    let kit_dir = root.join("user-kit");
+    fs::create_dir_all(&kit_dir).unwrap();
+    fs::write(kit_dir.join("NOTES.md"), "notes\n").unwrap();
+    let kit = kit_dir.to_str().unwrap();
+    let stderr_of = |out: &std::process::Output| String::from_utf8_lossy(&out.stderr).into_owned();
+
+    // fork-and-flush with its defaults: kit, no hint, 8 evals per leg, 4 paired reads, bar 1%.
+    let eight_steps = format!(
+        "[[{}]]",
+        (1..=8)
+            .map(|step| format!("{{\"cycles\": {}}}", 1000 - step * 10))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    let (repo, dump, out) = run_swarm_arm(
+        &root.join("fork-and-flush"),
+        &eight_steps,
+        "keep",
+        &["--legs", "1", "--method", "fork-and-flush", "--kit", kit],
+    );
+    assert_run_ok(&out);
+    let log = stderr_of(&out);
+    assert!(
+        log.contains("rules · method fork-and-flush · kit ")
+            && log.contains(" · no hint · 8 evals per leg · 4 paired reads, bar 1%\n"),
+        "{log}"
+    );
+    let (gates, legs) = read_history(&repo);
+    assert_eq!(legs[0]["stop_reason"].as_str(), Some("eval_budget_reached"));
+    assert_eq!(legs[0]["worker_evals"].as_u64(), Some(8));
+    assert_eq!(legs[0]["kit_files"].as_u64(), Some(1));
+    assert!(legs[0]["target_hint"].is_null());
+    assert_eq!(gates[0]["reads_requested"].as_u64(), Some(4));
+    assert_eq!(gates[0]["bar_pct"].as_f64(), Some(1.0));
+    assert!(gates[0].get("verifier").is_none());
+    assert!(!repo.join(".nanoflush/archive.jsonl").exists());
+    assert_eq!(
+        read_json_file(&dump.join("kit-0.json"))["NOTES.md"].as_str(),
+        Some("notes\n")
+    );
+    assert_eq!(
+        read_status_json(&repo)["incumbent_score"].as_f64(),
+        Some(920.0)
+    );
+
+    // swarm-evolve with its defaults: archive, merge every 3, 4 paired reads, bar 1%, verifier.
+    let (repo, _, out) = run_swarm_arm(
+        &root.join("swarm-evolve"),
+        VERIFIER_SCRIPT,
+        "keep",
+        &["--legs", "1", "--method", "swarm-evolve"],
+    );
+    assert_run_ok(&out);
+    assert!(
+        stderr_of(&out).contains(
+            "rules · method swarm-evolve · no hint · 4 paired reads, bar 1% · verifier · archive · merge every 3 legs\n"
+        ),
+        "{}",
+        stderr_of(&out)
+    );
+    let (gates, legs) = read_history(&repo);
+    assert_eq!(gates[0]["reads_requested"].as_u64(), Some(4));
+    assert_eq!(gates[0]["verifier"]["verdict"].as_str(), Some("keep"));
+    assert!(repo.join(".nanoflush/archive.jsonl").exists());
+    assert!(
+        legs[0].get("worker_evals").is_none(),
+        "swarm-evolve sets no leg budget"
+    );
+
+    // Both methods at once; numbers given by their own flags win over the presets' defaults.
+    let (repo, _, out) = run_swarm_arm(
+        &root.join("both"),
+        VERIFIER_SCRIPT,
+        "keep",
+        &[
+            "--legs",
+            "1",
+            "--method",
+            "swarm-evolve,fork-and-flush",
+            "--kit",
+            kit,
+            "--evals-per-leg",
+            "1",
+            "--paired-reads",
+            "2",
+            "--merge-every",
+            "5",
+        ],
+    );
+    assert_run_ok(&out);
+    let log = stderr_of(&out);
+    assert!(
+        log.contains("rules · method fork-and-flush + swarm-evolve · kit "),
+        "{log}"
+    );
+    assert!(
+        log.contains(" · no hint · 1 evals per leg · 2 paired reads, bar 1% · verifier · archive · merge every 5 legs\n"),
+        "{log}"
+    );
+    let (gates, legs) = read_history(&repo);
+    assert_eq!(gates[0]["reads_requested"].as_u64(), Some(2));
+    assert_eq!(legs[0]["worker_evals"].as_u64(), Some(1));
+    assert_eq!(
+        legs[0]["kit_files"].as_u64(),
+        Some(2),
+        "user kit plus the archive digest"
+    );
+
+    // No method: only the flag the test helper always passes (--no-hint) is listed.
+    let (_, _, out) = run_swarm_arm(
+        &root.join("plain"),
+        VERIFIER_SCRIPT,
+        "keep",
+        &["--legs", "1"],
+    );
+    assert_run_ok(&out);
+    assert!(
+        stderr_of(&out).contains("nanoflush: rules · no hint\n"),
+        "{}",
+        stderr_of(&out)
+    );
+
+    for (bad, needle) in [
+        (
+            &["--method", "fork-and-flush"][..],
+            "--method fork-and-flush needs --kit DIR",
+        ),
+        (
+            &["--method", "hill-climb"][..],
+            "unknown --method \"hill-climb\"",
+        ),
+        (
+            &[
+                "--method",
+                "fork-and-flush",
+                "--kit",
+                kit,
+                "--hint-first-leg",
+            ][..],
+            "cannot set both --no-hint and --hint-first-leg",
+        ),
+    ] {
+        let (_, _, out) = run_swarm_arm(&root.join("bad"), VERIFIER_SCRIPT, "keep", bad);
+        assert!(!out.status.success());
+        assert!(stderr_of(&out).contains(needle), "{}", stderr_of(&out));
+        drop(remove_tree_force(&root.join("bad")));
+    }
+
+    drop(remove_tree_force(&root));
+}
