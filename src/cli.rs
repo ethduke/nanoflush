@@ -28,7 +28,8 @@ const DEFAULT_SOLO_LEGS: u32 = 5;
 const DEFAULT_EVAL_TIMEOUT_SECS: u64 = 300;
 const DEFAULT_LEG_TIMEOUT_SECS: u64 = 7_200;
 
-const BOOLEAN_FLAGS: [&str; 16] = [
+const BOOLEAN_FLAGS: [&str; 17] = [
+    "verifier",
     "archive",
     "no-hint",
     "help",
@@ -103,6 +104,8 @@ options:
       --no-hint                    [nanoflush] never give a leg a numeric stretch target (skips the stretch-hint model call)
       --paired-reads K             [nanoflush] promotion gate: before a candidate replaces the global or island best, evaluate
                                    parent and candidate back to back K times in fresh trees (default: off = single-eval greedy)
+      --verifier                   [nanoflush] with --paired-reads: a candidate that passed the paired reads is also shown to an adversarial
+                                   model call that argues the gain is not real; anything but an explicit keep discards the candidate
       --promote-bar PERCENT        [nanoflush] with --paired-reads: promote only if the mean paired gain is > 0 and >= PERCENT (default: 0)
       --no-apply                   do not copy new record submissions back into workspace
       --reinit                     re-initialize .nanoflush/plan.json even if it already exists
@@ -412,6 +415,7 @@ const fn init_and_auto_allowed_bools() -> &'static [&'static str] {
         "min",
         "max",
         "no-referee",
+        "verifier",
         "archive",
         "no-hint",
         "hint-first-leg",
@@ -427,6 +431,7 @@ const fn run_allowed_bools() -> &'static [&'static str] {
         "yes",
         "no-apply",
         "no-referee",
+        "verifier",
         "archive",
         "no-hint",
         "hint-first-leg",
@@ -677,6 +682,11 @@ fn execute_legs(
         ));
     }
     let paired_gate = parse_paired_gate(parsed)?;
+    if parsed.flag("verifier") && paired_gate.is_none() {
+        return Err(Error::Usage(
+            "--verifier requires --paired-reads K (it judges the paired reads)".to_owned(),
+        ));
+    }
     if parsed.flag("no-hint") && parsed.flag("hint-first-leg") {
         return Err(Error::Usage(
             "cannot set both --no-hint and --hint-first-leg".to_owned(),
@@ -718,6 +728,7 @@ fn execute_legs(
             swarm: SwarmRules {
                 archive: parsed.flag("archive"),
                 merge_every,
+                verifier: parsed.flag("verifier"),
             },
         },
         plan,

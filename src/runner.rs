@@ -30,6 +30,7 @@ use crate::{
         generate_dynamic_stretch_target,
     },
     setup::load_plan,
+    verifier::{VerifierOutcome, VerifierRequest, run_verifier},
     workspace::{
         IsolatedAgentHome, KIT_DIR_NAME, KitExtra, copy_clean_tree, hash_keep_files,
         overlay_keep_files, remove_tree_force, stage_isolated_agent_home, stage_readonly_kit,
@@ -139,9 +140,14 @@ pub struct PairedGateEvent {
     pub pairs: Vec<PairedRead>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mean_gain_pct: Option<f64>,
+    /// The final decision: the paired reads cleared the bar and, with `--verifier`, the verifier
+    /// answered "keep".
     pub passed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// `--verifier`: the adversarial verifier's decision (asked only when the reads passed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verifier: Option<VerifierOutcome>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -229,6 +235,9 @@ pub(crate) struct SwarmRules {
     /// `--merge-every M`: every `M`-th leg also receives a second parent from the archive, built
     /// on a different mechanism than its seed, and is asked to recombine the two.
     pub(crate) merge_every: Option<u32>,
+    /// `--verifier`: a candidate that passed the paired gate also needs an explicit "keep" from
+    /// an adversarial model call.
+    pub(crate) verifier: bool,
 }
 
 struct SharedPool {
@@ -900,9 +909,9 @@ fn verify_and_promote_inflight_candidates(
                 .then_some((guard.global_best_hash, guard.state.incumbent_score))
             };
             let gate_evals = 2 * u64::from(gate.reads);
-            let passed = snapshot.is_some_and(|(_, parent_score)| {
-                opts.eval_meter.take_free(gate_evals)
-                    && run_paired_gate(
+            let (passed, verifier_cost) = match snapshot {
+                Some((_, parent_score)) if opts.eval_meter.take_free(gate_evals) => {
+                    run_paired_gate(
                         opts,
                         plan,
                         gate,
@@ -919,8 +928,21 @@ fn verify_and_promote_inflight_candidates(
                         &cand.stage_dir,
                         log_lock,
                     )
-            });
+                }
+                _ => (false, NanoUsd::ZERO),
+            };
             drop(remove_tree_force(&parent_stage));
+            if !verifier_cost.is_zero() {
+                // The verifier ran on behalf of the leg that asked for this early promotion.
+                let mut guard = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.state.total_spent_usd =
+                    guard.state.total_spent_usd.saturating_add(verifier_cost);
+                if let Some(isl) = guard.state.islands.get_mut(requester_slot) {
+                    isl.spent_usd = isl.spent_usd.saturating_add(verifier_cost);
+                }
+            }
             if !passed {
                 drop(remove_tree_force(&cand.stage_dir));
                 continue;
@@ -1349,6 +1371,7 @@ fn complete_assigned_leg(
     // Paired-read gate (opt-in). The reads run with the pool unlocked; the loop re-checks under
     // the lock afterwards so a verdict is only ever applied to the incumbent it was read against.
     let mut gate_verdicts: Vec<GateVerdict> = Vec::new();
+    let mut verifier_spent = NanoUsd::ZERO;
     if let (Some(gate), Ok(executed)) = (opts.paired_gate, leg_res.as_ref())
         && let Some((score, winner_dir, winner_hash)) = executed.verified_best.as_ref()
     {
@@ -1372,25 +1395,29 @@ fn complete_assigned_leg(
             let snapshot_ok = snapshot_keep_files(&parent.dir, &parent_stage, plan).is_ok();
             drop(guard);
             let gate_evals = 2 * u64::from(gate.reads);
-            let passed = snapshot_ok
-                && take_leg_evals(opts, assignment, gate_evals)
-                && run_paired_gate(
-                    opts,
-                    plan,
-                    gate,
-                    &GateSubject {
-                        leg: assignment.leg_number,
-                        island: u32::try_from(assignment.island_idx + 1).unwrap_or(u32::MAX),
-                        stage: "leg_end",
-                        parent: parent.kind,
-                        parent_recorded_score: parent.recorded_score,
-                        candidate_screen_score: *score,
-                        prepaid_evals: gate_evals,
-                    },
-                    &parent_stage,
-                    winner_dir,
-                    log_lock,
-                );
+            let (passed, verifier_cost) =
+                if snapshot_ok && take_leg_evals(opts, assignment, gate_evals) {
+                    run_paired_gate(
+                        opts,
+                        plan,
+                        gate,
+                        &GateSubject {
+                            leg: assignment.leg_number,
+                            island: u32::try_from(assignment.island_idx + 1).unwrap_or(u32::MAX),
+                            stage: "leg_end",
+                            parent: parent.kind,
+                            parent_recorded_score: parent.recorded_score,
+                            candidate_screen_score: *score,
+                            prepaid_evals: gate_evals,
+                        },
+                        &parent_stage,
+                        winner_dir,
+                        log_lock,
+                    )
+                } else {
+                    (false, NanoUsd::ZERO)
+                };
+            verifier_spent = verifier_spent.saturating_add(verifier_cost);
             drop(remove_tree_force(&parent_stage));
             gate_verdicts.push(GateVerdict {
                 parent_hash: parent.hash,
@@ -1415,7 +1442,10 @@ fn complete_assigned_leg(
 
     let host_cp_dir = leg_checkpoint_root(opts.state_dir, assignment.leg_number);
     let executed = match leg_res {
-        Ok(done) => done,
+        Ok(mut done) => {
+            done.total_leg_spent = done.total_leg_spent.saturating_add(verifier_spent);
+            done
+        }
         Err(err) => {
             if let Some(lb) = live_budget {
                 lb.clear_slot(assignment.island_idx);
@@ -1685,8 +1715,10 @@ fn snapshot_keep_files(source: &Path, dest: &Path, plan: &Plan) -> Result<()> {
     overlay_keep_files(source, dest, &plan.keep)
 }
 
-/// Runs the paired reads for one candidate against one incumbent snapshot, appends the decision
-/// to `history.jsonl`, logs it, and returns whether the mean paired gain cleared the bar.
+/// Runs the paired reads for one candidate against one incumbent snapshot and, with `--verifier`,
+/// the adversarial verifier on a candidate whose reads passed. Appends the decision to
+/// `history.jsonl`, logs it, and returns whether the candidate may be promoted together with
+/// what the verifier call cost.
 fn run_paired_gate(
     opts: &RunOptions<'_>,
     plan: &Plan,
@@ -1695,7 +1727,7 @@ fn run_paired_gate(
     parent_dir: &Path,
     candidate_dir: &Path,
     log_lock: &Arc<Mutex<()>>,
-) -> bool {
+) -> (bool, NanoUsd) {
     let scratch = opts.state_dir.join("scratch").join(format!(
         "paired-gate-{:04}-{}-{}",
         subject.leg, subject.stage, subject.parent
@@ -1715,7 +1747,27 @@ fn run_paired_gate(
     opts.eval_meter
         .refund(subject.prepaid_evals.saturating_sub(outcome.evals_run));
     let mean_gain_pct = outcome.mean_gain_pct();
-    let passed = mean_gain_pct.is_some_and(|mean| mean > 0.0 && mean >= gate.bar_pct);
+    let reads_passed = mean_gain_pct.is_some_and(|mean| mean > 0.0 && mean >= gate.bar_pct);
+    let verifier = (opts.swarm.verifier && reads_passed).then(|| {
+        run_verifier(&VerifierRequest {
+            nc_bin: opts.nc_bin,
+            scratch_parent: &opts.state_dir.join("scratch"),
+            plan,
+            model: choose_leg_model(opts.models, subject.leg.saturating_sub(1)),
+            thinking: opts.referee_thinking,
+            extra_nc_args: opts.extra_nc_args,
+            parent_dir,
+            candidate_dir,
+            pairs: &outcome.pairs,
+            mean_gain_pct: mean_gain_pct.unwrap_or(0.0),
+            bar_pct: gate.bar_pct,
+            tag: &format!("{:04}-{}-{}", subject.leg, subject.stage, subject.parent),
+        })
+    });
+    let verifier_cost = verifier
+        .as_ref()
+        .map_or(NanoUsd::ZERO, |verdict| verdict.cost_usd);
+    let passed = reads_passed && verifier.as_ref().is_none_or(VerifierOutcome::keeps);
     let event = PairedGateEvent {
         event: "paired_gate".to_owned(),
         unix_ms: current_unix_ms(),
@@ -1731,6 +1783,7 @@ fn run_paired_gate(
         mean_gain_pct,
         passed,
         error: outcome.error,
+        verifier,
     };
 
     let _lguard = log_lock
@@ -1742,10 +1795,17 @@ fn run_paired_gate(
         (None, Some(err)) => format!("reads failed ({err})"),
         (None, None) => "reads incomplete".to_owned(),
     };
+    let verifier_note = event.verifier.as_ref().map_or_else(String::new, |verdict| {
+        format!(
+            " · verifier {} ({})",
+            verdict.verdict.to_uppercase(),
+            verdict.error.as_deref().unwrap_or(&verdict.reason)
+        )
+    });
     let mut stderr = std::io::stderr();
     drop(writeln!(
         stderr,
-        "nanoflush: paired gate · leg {:02} (island {:02}, {}) vs {} best · {}/{} pair(s) · {detail} -> {}",
+        "nanoflush: paired gate · leg {:02} (island {:02}, {}) vs {} best · {}/{} pair(s) · {detail}{verifier_note} -> {}",
         subject.leg,
         subject.island,
         subject.stage,
@@ -1754,7 +1814,7 @@ fn run_paired_gate(
         gate.reads,
         if passed { "PROMOTE" } else { "REJECT" },
     ));
-    passed
+    (passed, verifier_cost)
 }
 
 fn append_history_record(state_dir: &Path, record: &LegRecord) -> Result<()> {

@@ -14,12 +14,15 @@ fork flag set, behaviour is upstream's.
 | Fixed leg budgets instead of the referee | `--evals-per-leg N`, `--leg-minutes M` | `eval.rs` `LegEvalControl`; `agent.rs` `stop_flag`; `runner.rs` `execute_single_leg_turn`, `harvest_leg_candidates` |
 | One evaluation budget for the whole run | `--eval-budget N` | `eval.rs` `EvalMeter`; `runner.rs` `acquire_next_leg`, `take_leg_evals`, `leg_host_eval_reserve` |
 | No numeric stretch target | `--no-hint` | `runner.rs` `execute_assigned_leg` |
+| Every candidate kept, by mechanism | `--archive` | `archive.rs`; `eval.rs` `execute_worker_eval_against_dirs`; `runner.rs` `stage_clean_leg`, `complete_assigned_leg` |
+| Merge legs | `--merge-every M` | `archive.rs` `pick_merge_parent`; `runner.rs` `execute_assigned_leg`, `build_merge_prompt_block`; `workspace.rs` `KitExtra` |
+| Adversarial verifier, kills by default | `--verifier` | `verifier.rs`; `runner.rs` `run_paired_gate` |
 | Something noisy to test against | — | `examples/toy-schedule-noisy` |
 
 ## Not built yet
 
 Each item is meant to stay opt-in and to be testable through the mock-`nanocode` tests in
-`tests/end_to_end.rs`. Suggested order is top to bottom; items 5 to 8 build on a shared "promotion pipeline".
+`tests/end_to_end.rs`. Suggested order is top to bottom.
 
 ### Known limits of the budgets that are built
 
@@ -28,7 +31,7 @@ Each item is meant to stay opt-in and to be testable through the mock-`nanocode`
 - An in-flight seed promotion is skipped, not queued, when the free budget cannot pay for it; the owning leg's reservation still covers the candidate at leg end.
 - The fork flags are not persisted (see "Persist the fork flags"), so a resumed run must repeat `--eval-budget`; `evals_used` itself is persisted.
 
-### 4. Re-baseline the incumbent on the paired mean (follow-on to the gate)
+### 1. Re-baseline the incumbent on the paired mean (follow-on to the gate)
 
 The gate decides on paired reads, but the score *recorded* for a promoted candidate is still the
 single harvest read (`complete_assigned_leg` → `guard.state.incumbent_score = score`), and the
@@ -40,56 +43,36 @@ drop the single-read screen when the gate is on and gate every new leg-best. Bot
 the stretch hint in `runner.rs` `build_slot_assignment`; that is why it was left out of the first
 cut.
 
-### 5. `archive.jsonl`: every candidate, including failures, by mechanism
+### Known limits of the archive, merge legs and verifier
 
-- **`src/eval.rs`** — `execute_worker_eval_against_dirs` is where every worker evaluation passes.
-  Today only the leg's single best survives (`maybe_checkpoint_leg_best` overwrites
-  `best_candidate/`), other successful reads leave one score line in `eval_events.jsonl`, and a
-  failed evaluation returns before anything is logged at all. The archive needs a copy of the
-  keep files for every evaluated candidate (keyed by `hash_keep_files`) taken before the staging
-  directory is removed, plus the outcome (score or failure tail).
-- **Mechanism label** — nothing in the current protocol carries one. Either the worker passes it
-  (`nanoclimb-eval --mechanism "..." [path]`, parsed in `cli.rs` `cmd_worker_eval` and added to
-  `IpcEvalRequest` in `eval.rs`) or a model call labels candidates afterwards (see item 7 for the
-  call pattern). The first is free and testable with the mock.
-- **`src/runner.rs`** — append one record per candidate to `<state>/archive.jsonl` and keep the
-  files under `<state>/archive/<hash>/`. `history.jsonl` already mixes leg records with
-  `paired_gate` events, so gate verdicts can be joined to archive entries by leg and hash.
-- **Digest into the kit** — `stage_clean_leg` already re-reads `--kit` at every leg start; add a
-  generated file (for example `kit/ARCHIVE.md`: mechanism, best paired gain, verdict, count)
-  written into the staged copy, not into the user's kit directory.
+- **Mechanism labels are the worker's own words.** Two workers can name one idea differently, and
+  an unlabelled candidate lands in `unlabelled`. A model call that normalises labels would fix
+  this; nothing does today.
+- **A merge parent need not have passed the gate.** In greedy mode only the incumbent line ever
+  passes it, so the second parent is the best single-read candidate of another mechanism.
+- **Merge scheduling is a fixed period** (`leg % M == 0`); it does not look at stalls.
+- **The archive is never pruned**, and the digest is rebuilt from the whole file at every leg start.
+- **The verifier sees whole files, not a diff**, truncated at 6,000 characters per file.
+- **The verifier is tested on the end-of-leg path only.** The in-flight promotion path calls the
+  same function but has no test of its own with `--verifier`.
 
-### 6. Merge legs
+### 2. `--method` presets
 
-A leg that receives two candidates from different mechanisms and is asked to recombine them.
+One switch per method, each turning on a fixed bundle of the per-rule flags, so an arm cannot be
+run with a rule forgotten and the ledger names the method. The per-rule flags stay for ablations.
 
-- **`src/runner.rs`** — `LegAssignment` has exactly one `seed_dir`, and in greedy mode
-  `build_slot_assignment` always points it at the global best. A merge leg needs a second parent:
-  stage it read-only beside the kit (`work/parents/b/…`, reusing `stage_readonly_kit`), add a
-  merge variant of `build_worker_prompt`, and record both parent hashes in `LegRecord`.
-- **Scheduling** — add a policy in `acquire_next_leg` (for example every `M`-th leg, when the
-  archive holds two gate-passing candidates with different mechanism labels).
-- **Depends on** item 5 (the archive is the only place a second, non-incumbent candidate and its
-  mechanism can come from) and on the gate (the merged result is promoted against the better
-  parent).
-- **Blocker to be aware of** — in greedy mode the per-island `best/` directories cannot serve as
-  merge parents; see "Surprises" below.
+- Proposed bundles (the split between the two methods is still to be confirmed by the author):
+  `--method fork-and-flush` = `--kit` (required), `--no-hint`, `--evals-per-leg` /
+  `--leg-minutes`, `--paired-reads` + `--promote-bar`;
+  `--method swarm-evolve` = `--archive`, `--merge-every`, `--paired-reads`, `--verifier`
+  (and `--rules-cmd` once built).
+- Numeric values (`K`, the bar, `N`, `M`) need defaults in the preset that an explicit flag
+  overrides; a flag that contradicts the preset should be an error, not a silent override.
+- **`src/cli.rs`** — expand the preset into the same `RunOptions` fields before validation
+  (`SwarmRules` already groups the archive, merge and verifier settings). Record the method name
+  and the expanded settings in `state.json` (see "Persist the fork flags").
 
-### 7. Adversarial verifier (defaults to kill)
-
-A stateless model call that sees the parent, the candidate and the paired reads and must argue
-the gain is not real; promotion needs an explicit "keep".
-
-- **`src/referee.rs`** — follow `evaluate_two_gate_referee`: build a prompt, run
-  `agent.rs` `run_agent_turn` with `ephemeral: true`, parse with `extract_json_object`. Any parse
-  failure, timeout or missing field must count as "kill" (the referee does the opposite: it
-  fails open to "continue").
-- **`src/runner.rs`** — call it after the paired gate passes, in the same two places. Its cost
-  must be added to the leg's spend (`LivePoolBudget::set_slot_inflight`) like referee cost is.
-- **Tests** — the mock recognises helper calls by a marker sentence in the prompt
-  (`tests/fixtures/mock_nanocode.py`); add one for the verifier.
-
-### 8. `--rules-cmd CMD`
+### 3. `--rules-cmd CMD`
 
 A user command that must exit `0` on the candidate before promotion (licence headers, banned
 imports, size limits…).
@@ -100,11 +83,12 @@ imports, size limits…).
 - **`src/runner.rs`** — same two promotion sites, before the paired gate (it is cheaper).
 - Rejections should be written to `history.jsonl` as their own event, like `paired_gate`.
 
-### Shared refactor worth doing before items 7 and 8
+### Shared refactor worth doing before `--rules-cmd`
 
 Promotion is decided in two places with slightly different bookkeeping
 (`complete_assigned_leg` and `verify_and_promote_inflight_candidates`). The paired gate is wired
-into both by hand. Before adding the rules command and the verifier, pull the sequence
+into both by hand (the verifier rides inside `run_paired_gate`, so it needed no third wiring).
+Before adding the rules command, pull the sequence
 "screen → rules → paired reads → verifier → verdict" into one function that both call, returning a
 verdict tied to the parent fingerprint as `GateVerdict` does now.
 

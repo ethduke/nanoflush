@@ -30,6 +30,7 @@ pub mod plan;
 pub mod referee;
 pub(crate) mod runner;
 pub(crate) mod setup;
+pub mod verifier;
 pub mod workspace;
 
 pub use archive::ArchiveRecord;
@@ -40,3 +41,4 @@ pub use eval::PairedRead;
 pub use plan::{Direction, HintTier, Plan, SwarmMode, select_hint_tier};
 pub use referee::{RefereeCheckRecord, min_context_tokens_before_referee};
 pub use runner::{IslandState, LegRecord, PairedGateEvent, RunState};
+pub use verifier::VerifierOutcome;

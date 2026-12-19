@@ -3604,3 +3604,166 @@ fn merge_every_gives_a_leg_a_second_parent_from_a_different_mechanism() {
 
     drop(remove_tree_force(&root));
 }
+
+const VERIFIER_SCRIPT: &str = r#"[[{"cycles": 900, "mech": "unrolling"}]]"#;
+
+#[test]
+fn verifier_needs_an_explicit_keep_and_kills_by_default() {
+    let root = make_temp_dir("verifier");
+    let gated = ["--legs", "1", "--paired-reads", "2"];
+    let with_verifier = ["--legs", "1", "--paired-reads", "2", "--verifier"];
+
+    // Paired gate alone: promoted, and the verifier is never called.
+    let (repo, dump, out) = run_swarm_arm(&root.join("gate-only"), VERIFIER_SCRIPT, "kill", &gated);
+    assert_run_ok(&out);
+    let (gates, legs) = read_history(&repo);
+    assert!(gates[0].get("verifier").is_none());
+    assert!(!dump.join("verifier_calls").exists());
+    assert_eq!(
+        read_status_json(&repo)["incumbent_score"].as_f64(),
+        Some(900.0)
+    );
+    let spent_without = legs[0]["spent_usd"].clone();
+
+    // "keep": promoted; the verdict and its cost are recorded, and the cost is added to the leg.
+    let (repo, dump, out) =
+        run_swarm_arm(&root.join("keep"), VERIFIER_SCRIPT, "keep", &with_verifier);
+    assert_run_ok(&out);
+    let (gates, legs) = read_history(&repo);
+    assert_eq!(gates.len(), 1);
+    assert_eq!(gates[0]["passed"].as_bool(), Some(true));
+    assert_eq!(gates[0]["verifier"]["verdict"].as_str(), Some("keep"));
+    assert_eq!(
+        gates[0]["verifier"]["reason"].as_str(),
+        Some("gain is consistent across pairs")
+    );
+    assert!(gates[0]["verifier"].get("error").is_none());
+    assert_eq!(legs[0]["improved_incumbent"].as_bool(), Some(true));
+    assert_ne!(
+        legs[0]["spent_usd"], spent_without,
+        "verifier cost is charged to the leg"
+    );
+    assert_eq!(
+        read_status_json(&repo)["incumbent_score"].as_f64(),
+        Some(900.0)
+    );
+    assert_eq!(
+        fs::read_to_string(dump.join("verifier_calls")).unwrap(),
+        "1"
+    );
+    let prompt = fs::read_to_string(dump.join("verifier-prompt-0.txt")).unwrap();
+    for needle in [
+        "--- CURRENT BEST: solver.py ---",
+        "return 1000",
+        "--- CANDIDATE: solver.py ---",
+        "return 900",
+        "pair 1: current best = 1000, candidate = 900, gain = +10.000%",
+        "pair 2: current best = 1000, candidate = 900, gain = +10.000%",
+        "Mean paired gain: +10.000%",
+        "Score: lower is better.",
+    ] {
+        assert!(prompt.contains(needle), "missing {needle:?} in:\n{prompt}");
+    }
+
+    // "kill", an unreadable reply and a failed call all discard the candidate.
+    for (mode, error_needle) in [
+        ("kill", None),
+        ("garbage", Some("no JSON verdict")),
+        ("fail", Some("")),
+    ] {
+        let (repo, _, out) = run_swarm_arm(&root.join(mode), VERIFIER_SCRIPT, mode, &with_verifier);
+        assert_run_ok(&out);
+        let (gates, legs) = read_history(&repo);
+        assert_eq!(gates.len(), 1, "{mode}");
+        assert_eq!(gates[0]["mean_gain_pct"].as_f64(), Some(10.0), "{mode}");
+        assert_eq!(gates[0]["passed"].as_bool(), Some(false), "{mode}");
+        assert_eq!(
+            gates[0]["verifier"]["verdict"].as_str(),
+            Some("kill"),
+            "{mode}"
+        );
+        match error_needle {
+            None => {
+                assert!(gates[0]["verifier"].get("error").is_none());
+                assert_eq!(
+                    gates[0]["verifier"]["reason"].as_str(),
+                    Some("change only touches a comment")
+                );
+            }
+            Some(needle) => assert!(
+                gates[0]["verifier"]["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains(needle),
+                "{mode}: {}",
+                gates[0]["verifier"]
+            ),
+        }
+        assert_eq!(legs[0]["gate_rejected"].as_bool(), Some(true), "{mode}");
+        assert_eq!(
+            legs[0]["improved_incumbent"].as_bool(),
+            Some(false),
+            "{mode}"
+        );
+        assert_eq!(
+            read_status_json(&repo)["incumbent_score"].as_f64(),
+            Some(1000.0),
+            "{mode}"
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("verifier KILL"),
+            "{mode}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // A candidate the paired reads already refuse is never sent to the verifier.
+    let (repo, dump, out) = run_swarm_arm(
+        &root.join("bar"),
+        VERIFIER_SCRIPT,
+        "keep",
+        &[
+            "--legs",
+            "1",
+            "--paired-reads",
+            "2",
+            "--promote-bar",
+            "50",
+            "--verifier",
+        ],
+    );
+    assert_run_ok(&out);
+    let (gates, _) = read_history(&repo);
+    assert_eq!(gates[0]["passed"].as_bool(), Some(false));
+    assert!(gates[0].get("verifier").is_none());
+    assert!(!dump.join("verifier_calls").exists());
+
+    // With --archive the refusal reaches the archive's verdict line.
+    let (repo, _, out) = run_swarm_arm(
+        &root.join("archived-kill"),
+        VERIFIER_SCRIPT,
+        "kill",
+        &[
+            "--legs",
+            "1",
+            "--paired-reads",
+            "2",
+            "--verifier",
+            "--archive",
+        ],
+    );
+    assert_run_ok(&out);
+    let archive = read_json_lines(&repo.join(".nanoflush/archive.jsonl"));
+    let verdict = archive
+        .iter()
+        .find(|rec| rec["event"] == "verdict")
+        .unwrap();
+    assert_eq!(verdict["promoted"].as_bool(), Some(false));
+    assert_eq!(verdict["gate_rejected"].as_bool(), Some(true));
+
+    let (_, _, out) = run_swarm_arm(&root.join("bad"), VERIFIER_SCRIPT, "keep", &["--verifier"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--verifier requires --paired-reads"));
+
+    drop(remove_tree_force(&root));
+}
