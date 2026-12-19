@@ -21,6 +21,7 @@
 #![warn(unreachable_pub)]
 
 pub(crate) mod agent;
+pub mod archive;
 pub(crate) mod cli;
 pub mod cost;
 pub mod error;
@@ -31,6 +32,7 @@ pub(crate) mod runner;
 pub(crate) mod setup;
 pub mod workspace;
 
+pub use archive::ArchiveRecord;
 pub use cli::{dispatch, main_entry};
 pub use cost::NanoUsd;
 pub use error::{Error, Result};

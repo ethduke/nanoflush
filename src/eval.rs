@@ -16,6 +16,7 @@ use serde_json::Value;
 
 use crate::{
     agent::LivePoolBudget,
+    archive::{ArchiveSink, record_candidate},
     cost::NanoUsd,
     error::{Error, Result},
     plan::{Direction, format_score},
@@ -69,6 +70,8 @@ pub(crate) struct PoolEvalLogger {
     pub(crate) island: u32,
     pub(crate) slot_idx: usize,
     pub(crate) live_budget: Option<Arc<LivePoolBudget>>,
+    /// `--archive`: where every evaluation of this leg is recorded.
+    pub(crate) archive: Option<ArchiveSink>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -477,6 +480,7 @@ pub(crate) fn run_worker_eval(
         &spec,
         candidate_override,
         None,
+        None,
     )?;
     if !stdout_txt.is_empty() {
         write!(out, "{stdout_txt}")
@@ -493,6 +497,7 @@ fn execute_worker_eval_against_dirs(
     spec: &WorkerEvalSpec,
     candidate_override: Option<&Path>,
     pool_logger: Option<&PoolEvalLogger>,
+    mechanism: Option<&str>,
 ) -> Result<(String, String)> {
     let scratch_dir = checkpoint_root.join("verify_tmp");
     let staged_override = if let Some(raw_cand) = candidate_override {
@@ -515,9 +520,20 @@ fn execute_worker_eval_against_dirs(
         &scratch_dir,
         spec.timeout_secs,
     );
+    let archive = pool_logger.and_then(|pl| pl.archive.as_ref().map(|sink| (sink, &pl.write_lock)));
     let outcome = match eval_res {
         Ok(ok) => ok,
         Err(err) => {
+            if let Some((sink, write_lock)) = archive {
+                record_candidate(
+                    sink,
+                    write_lock,
+                    candidate_source,
+                    &spec.keep,
+                    mechanism,
+                    Err(&err.to_string()),
+                );
+            }
             if let Some(ref stage) = staged_override {
                 drop(remove_tree_force(stage));
             }
@@ -545,6 +561,16 @@ fn execute_worker_eval_against_dirs(
         }
         res
     };
+    if let Some((sink, write_lock)) = archive {
+        record_candidate(
+            sink,
+            write_lock,
+            candidate_source,
+            &spec.keep,
+            mechanism,
+            Ok(outcome.score),
+        );
+    }
     if let Some(ref stage) = staged_override {
         drop(remove_tree_force(stage));
     }
@@ -737,6 +763,9 @@ struct IpcEvalRequest {
     req_id: String,
     #[serde(default)]
     staged_rel: Option<String>,
+    /// `nanoclimb-eval --mechanism "..."`: the worker's label for the idea behind the candidate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mechanism: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -916,6 +945,7 @@ fn handle_ipc_eval_request(
             spec,
             cand_opt.as_deref(),
             pool_logger,
+            req.mechanism.as_deref(),
         ) {
             Ok((stdout, stderr)) => IpcEvalResponse {
                 ok: true,
@@ -984,6 +1014,7 @@ fn resolve_safe_staged_rel(ipc_dir: &Path, raw_rel: &str) -> Result<PathBuf> {
 pub(crate) fn run_worker_eval_via_ipc(
     ipc_dir: &Path,
     candidate_override: Option<&Path>,
+    mechanism: Option<String>,
     out: &mut dyn Write,
     err_out: &mut dyn Write,
 ) -> Result<()> {
@@ -1055,7 +1086,14 @@ pub(crate) fn run_worker_eval_via_ipc(
 
     let req_path = abs_ipc.join(format!("req-{req_id}.json"));
     let resp_path = abs_ipc.join(format!("resp-{req_id}.json"));
-    let write_res = write_json_atomic(&req_path, &IpcEvalRequest { req_id, staged_rel });
+    let write_res = write_json_atomic(
+        &req_path,
+        &IpcEvalRequest {
+            req_id,
+            staged_rel,
+            mechanism,
+        },
+    );
     if let Err(err) = write_res {
         if let Some(ref stage) = cleanup_stage {
             drop(remove_tree_force(stage));

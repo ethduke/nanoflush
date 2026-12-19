@@ -16,6 +16,7 @@ use crate::{
         AgentTurnRequest, LivePoolBudget, LiveRefereeState, PoolBudgetWatch, StopReason,
         run_agent_turn,
     },
+    archive::{self, ARCHIVE_DIGEST_NAME, ArchiveSink},
     cost::NanoUsd,
     error::{Error, Result},
     eval::{
@@ -30,9 +31,9 @@ use crate::{
     },
     setup::load_plan,
     workspace::{
-        IsolatedAgentHome, KIT_DIR_NAME, copy_clean_tree, hash_keep_files, overlay_keep_files,
-        remove_tree_force, stage_isolated_agent_home, stage_readonly_kit, validate_keep_path,
-        write_json_atomic,
+        IsolatedAgentHome, KIT_DIR_NAME, KitExtra, copy_clean_tree, hash_keep_files,
+        overlay_keep_files, remove_tree_force, stage_isolated_agent_home, stage_readonly_kit,
+        validate_keep_path, write_json_atomic,
     },
 };
 
@@ -210,6 +211,15 @@ pub(crate) struct RunOptions<'a> {
     pub(crate) leg_budget: Option<LegBudget>,
     /// Counts every evaluation of the run and enforces `--eval-budget` when one is set.
     pub(crate) eval_meter: Arc<EvalMeter>,
+    /// The archive / merge / verifier rules.
+    pub(crate) swarm: SwarmRules,
+}
+
+/// The opt-in rules that work on the population of candidates rather than on one leg.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SwarmRules {
+    /// `--archive`: record every evaluated candidate and give each leg a digest of the record.
+    pub(crate) archive: bool,
 }
 
 struct SharedPool {
@@ -387,25 +397,27 @@ pub(crate) fn run_research_loop(
 /// Rejects a `--kit` that is not a directory or that would collide with a repository path or a
 /// submission file once staged as `work/kit/`.
 fn validate_kit_option(opts: &RunOptions<'_>, plan: &Plan) -> Result<()> {
-    let Some(kit_dir) = opts.kit_dir else {
-        return Ok(());
-    };
-    if !kit_dir.is_dir() {
+    if let Some(kit_dir) = opts.kit_dir
+        && !kit_dir.is_dir()
+    {
         return Err(Error::Usage(format!(
             "--kit must name an existing directory: {}",
             kit_dir.display()
         )));
     }
+    if opts.kit_dir.is_none() && !opts.swarm.archive {
+        return Ok(());
+    }
     if fs::symlink_metadata(opts.state_dir.join("base").join(KIT_DIR_NAME)).is_ok() {
         return Err(Error::Usage(format!(
-            "--kit is staged as `{KIT_DIR_NAME}/` inside each leg workspace, but the repository \
-             already has a top-level `{KIT_DIR_NAME}` entry"
+            "--kit and --archive stage `{KIT_DIR_NAME}/` inside each leg workspace, but the \
+             repository already has a top-level `{KIT_DIR_NAME}` entry"
         )));
     }
     for raw in &plan.keep {
         if validate_keep_path(raw)?.starts_with(KIT_DIR_NAME) {
             return Err(Error::Usage(format!(
-                "--kit is staged as `{KIT_DIR_NAME}/`, which collides with submission file {raw}"
+                "--kit and --archive stage `{KIT_DIR_NAME}/`, which collides with submission file {raw}"
             )));
         }
     }
@@ -1155,6 +1167,12 @@ fn execute_assigned_leg(
         island: island_id,
         slot_idx: assignment.island_idx,
         live_budget: live_budget.cloned(),
+        archive: opts.swarm.archive.then(|| ArchiveSink {
+            state_dir: opts.state_dir.to_path_buf(),
+            leg: assignment.leg_number,
+            island: island_id,
+            merge_parent: None,
+        }),
     };
     let mut staged = stage_clean_leg(
         opts,
@@ -1392,6 +1410,7 @@ fn complete_assigned_leg(
     let mut improved_global = false;
     let mut newly_improved_global = false;
     let leg_best_score = executed.verified_best.as_ref().map(|(s, _, _)| *s);
+    let leg_best_hash = executed.verified_best.as_ref().map(|(_, _, hash)| *hash);
 
     if let Some((score, ref winner_dir, winner_hash)) = executed.verified_best {
         let beat_starting_seed = plan.direction.is_better(score, assignment.starting_score);
@@ -1511,6 +1530,24 @@ fn complete_assigned_leg(
     drop(guard);
     drop(remove_tree_force(&host_cp_dir));
     drop(notify_guard);
+
+    if opts.swarm.archive
+        && let (Some(score), Some(hash)) = (leg_best_score, leg_best_hash)
+    {
+        archive::record_verdict(
+            &ArchiveSink {
+                state_dir: opts.state_dir.to_path_buf(),
+                leg: record.leg,
+                island: record.island,
+                merge_parent: None,
+            },
+            log_lock,
+            hash,
+            score,
+            record.improved_island || record.improved_incumbent,
+            record.gate_rejected,
+        );
+    }
 
     let _lguard = log_lock
         .lock()
@@ -1772,9 +1809,22 @@ fn stage_clean_leg<'a>(
     let home_root = leg_root.join("agent_home");
     copy_clean_tree(&base_dir, &work_dir, None)?;
     overlay_keep_files(&assignment.seed_dir, &work_dir, &plan.keep)?;
-    let kit_files = opts
-        .kit_dir
-        .map(|kit| stage_readonly_kit(kit, &work_dir.join(KIT_DIR_NAME)))
+    let digest = opts.swarm.archive.then(|| {
+        archive::build_digest(
+            &archive::read_archive(state_dir),
+            plan.direction,
+            &plan.unit,
+        )
+    });
+    let mut kit_extras = Vec::new();
+    if let Some(content) = digest.as_deref() {
+        kit_extras.push(KitExtra::File {
+            name: ARCHIVE_DIGEST_NAME,
+            content,
+        });
+    }
+    let kit_files = (opts.kit_dir.is_some() || !kit_extras.is_empty())
+        .then(|| stage_readonly_kit(opts.kit_dir, &work_dir.join(KIT_DIR_NAME), &kit_extras))
         .transpose()?;
     let isolated_home = stage_isolated_agent_home(&home_root)?;
 
@@ -1876,6 +1926,7 @@ fn execute_single_leg_turn(
         ctx.target,
         ctx.kit_files.as_deref(),
         opts.leg_budget,
+        opts.swarm.archive,
     );
     let fixed_budget = opts.leg_budget.is_some();
     let timeout_label = if opts
@@ -2238,6 +2289,7 @@ fn build_worker_prompt(
     target: Option<f64>,
     kit_files: Option<&[String]>,
     leg_budget: Option<LegBudget>,
+    archive: bool,
 ) -> String {
     let files = plan.keep.join(", ");
     let unit = unit_pad(&plan.unit);
@@ -2263,6 +2315,17 @@ fn build_worker_prompt(
     let budget_block = leg_budget
         .map(build_budget_prompt_block)
         .unwrap_or_default();
+    let archive_block = if archive {
+        format!(
+            "\n\nArchive: `{KIT_DIR_NAME}/{ARCHIVE_DIGEST_NAME}` lists every mechanism tried so far \
+             in this run and how it fared; read it before choosing a direction. Label the idea \
+             behind each candidate when you evaluate it, with \
+             `nanoclimb-eval --mechanism \"short name\"` (optionally followed by a candidate \
+             path), and reuse a label from that table when you continue the same idea."
+        )
+    } else {
+        String::new()
+    };
     format!(
         "Task: {}\n\n\
          Submission file(s): `{files}` (current verified score: {start_str}{unit}).\n\n\
@@ -2277,7 +2340,7 @@ fn build_worker_prompt(
            rely on temporary helper files.\n\
          - Feel free to build fast diagnostics, explore structural tradeoffs, or completely \
            rethink the architecture and data layout from scratch—do not wrap up early after a \
-           modest improvement.{kit_block}{budget_block}",
+           modest improvement.{kit_block}{budget_block}{archive_block}",
         plan.goal,
     )
 }

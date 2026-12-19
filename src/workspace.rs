@@ -363,13 +363,74 @@ pub(crate) fn copy_clean_tree(from: &Path, to: &Path, state_dir: Option<&Path>) 
 /// Copies the curated `--kit` folder into `dest` (a path inside a fresh leg workspace) and seals it
 /// read-only (`0444` files, `0555` directories). Returns the sorted relative paths of the regular
 /// files that were staged so the worker prompt can list them.
-pub(crate) fn stage_readonly_kit(kit_src: &Path, dest: &Path) -> Result<Vec<String>> {
+/// Something nanoflush itself adds to a leg's staged `kit/` folder, next to the user's kit.
+pub(crate) enum KitExtra<'a> {
+    /// A generated text file.
+    File { name: &'a str, content: &'a str },
+    /// A folder holding the submission files (`keep`) taken from `source`.
+    #[expect(dead_code, reason = "used by merge legs, added in the next commit")]
+    KeepFiles {
+        name: &'a str,
+        source: &'a Path,
+        keep: &'a [String],
+    },
+}
+
+pub(crate) fn stage_readonly_kit(
+    kit_src: Option<&Path>,
+    dest: &Path,
+    extras: &[KitExtra<'_>],
+) -> Result<Vec<String>> {
     if fs::symlink_metadata(dest).is_ok() {
         return Err(Error::PlanInvalid(format!(
-            "--kit cannot be staged: the workspace already contains `{KIT_DIR_NAME}`"
+            "the kit cannot be staged: the workspace already contains `{KIT_DIR_NAME}`"
         )));
     }
-    copy_clean_tree(kit_src, dest, None)?;
+    match kit_src {
+        Some(src) => copy_clean_tree(src, dest, None)?,
+        None => fs::create_dir_all(dest).map_err(|err| Error::io("create kit dir", dest, err))?,
+    }
+    for extra in extras {
+        let (name, written) = match extra {
+            KitExtra::File { name, content } => {
+                let path = dest.join(name);
+                if fs::symlink_metadata(&path).is_ok() {
+                    (name, None)
+                } else {
+                    (
+                        name,
+                        Some(
+                            fs::write(&path, content)
+                                .map_err(|err| Error::io("write kit file", &path, err)),
+                        ),
+                    )
+                }
+            }
+            KitExtra::KeepFiles { name, source, keep } => {
+                let path = dest.join(name);
+                if fs::symlink_metadata(&path).is_ok() {
+                    (name, None)
+                } else {
+                    (
+                        name,
+                        Some(
+                            fs::create_dir_all(&path)
+                                .map_err(|err| Error::io("create kit dir", &path, err))
+                                .and_then(|()| overlay_keep_files(source, &path, keep)),
+                        ),
+                    )
+                }
+            }
+        };
+        match written {
+            Some(res) => res?,
+            None => {
+                return Err(Error::PlanInvalid(format!(
+                    "the --kit folder already contains `{name}`, a name nanoflush generates"
+                )));
+            }
+        }
+    }
     let entries = scan_clean_entries(dest, None)?;
     let mut files = Vec::new();
     for (rel, kind) in &entries {

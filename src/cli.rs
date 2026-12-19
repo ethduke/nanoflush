@@ -16,8 +16,8 @@ use crate::{
     plan::{Direction, Plan, SwarmMode, TargetChoice, format_score},
     referee::{DEFAULT_REFEREE_THINKING, DEFAULT_REFEREE_WALL_INTERVAL_SECS},
     runner::{
-        LegBudget, PairedGate, RunOptions, RunState, default_base_threshold, load_or_init_state,
-        run_research_loop, unit_pad,
+        LegBudget, PairedGate, RunOptions, RunState, SwarmRules, default_base_threshold,
+        load_or_init_state, run_research_loop, unit_pad,
     },
     setup::{SetupOptions, initialize_research_plan, load_plan},
     workspace::write_json_atomic,
@@ -28,7 +28,8 @@ const DEFAULT_SOLO_LEGS: u32 = 5;
 const DEFAULT_EVAL_TIMEOUT_SECS: u64 = 300;
 const DEFAULT_LEG_TIMEOUT_SECS: u64 = 7_200;
 
-const BOOLEAN_FLAGS: [&str; 15] = [
+const BOOLEAN_FLAGS: [&str; 16] = [
+    "archive",
     "no-hint",
     "help",
     "version",
@@ -94,6 +95,9 @@ options:
       --leg-minutes M              [nanoflush] fixed leg budget: a leg ends after M minutes of wall-clock (implies --no-referee; same resume rule)
       --eval-budget N              [nanoflush] stop launching legs and refuse worker evaluations once the run has made N evaluations
                                    (worker reads, verification and paired-gate reads all count; persisted in state.json)
+      --archive                    [nanoflush] record every candidate a worker evaluates (failures included) in archive.jsonl with a copy of
+                                   its files, ask workers to label each with `nanoclimb-eval --mechanism NAME`, and give every leg a digest
+                                   of the archive as kit/ARCHIVE.md
       --no-hint                    [nanoflush] never give a leg a numeric stretch target (skips the stretch-hint model call)
       --paired-reads K             [nanoflush] promotion gate: before a candidate replaces the global or island best, evaluate
                                    parent and candidate back to back K times in fresh trees (default: off = single-eval greedy)
@@ -339,7 +343,8 @@ fn cmd_worker_eval(
     out: &mut dyn Write,
     err_out: &mut dyn Write,
 ) -> Result<()> {
-    parsed.allow(&["leg-root", "ipc-dir"], &[])?;
+    parsed.allow(&["leg-root", "ipc-dir", "mechanism"], &[])?;
+    let mechanism = parsed.one("mechanism")?;
     if parsed.words.len() > 2 {
         return Err(Error::Usage(
             "nanoclimb-eval accepts at most one optional candidate path: `nanoclimb-eval [path/to/candidate]`"
@@ -348,7 +353,13 @@ fn cmd_worker_eval(
     }
     let candidate_override = parsed.words.get(1).map(Path::new);
     if let Some(ipc_dir) = parsed.one("ipc-dir")? {
-        return run_worker_eval_via_ipc(Path::new(&ipc_dir), candidate_override, out, err_out);
+        return run_worker_eval_via_ipc(
+            Path::new(&ipc_dir),
+            candidate_override,
+            mechanism,
+            out,
+            err_out,
+        );
     }
     let leg_root = parsed.one("leg-root")?.ok_or_else(|| {
         Error::Usage("worker-eval requires --ipc-dir DIR or --leg-root DIR".to_owned())
@@ -398,6 +409,7 @@ const fn init_and_auto_allowed_bools() -> &'static [&'static str] {
         "min",
         "max",
         "no-referee",
+        "archive",
         "no-hint",
         "hint-first-leg",
         "direct-tools",
@@ -412,6 +424,7 @@ const fn run_allowed_bools() -> &'static [&'static str] {
         "yes",
         "no-apply",
         "no-referee",
+        "archive",
         "no-hint",
         "hint-first-leg",
         "direct-tools",
@@ -690,6 +703,9 @@ fn execute_legs(
             no_hint: parsed.flag("no-hint"),
             leg_budget,
             eval_meter,
+            swarm: SwarmRules {
+                archive: parsed.flag("archive"),
+            },
         },
         plan,
         state,

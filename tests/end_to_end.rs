@@ -3236,3 +3236,245 @@ fn eval_budget_caps_all_evaluations_of_a_run_and_reserves_host_reads() {
 
     drop(remove_tree_force(&root));
 }
+
+/// Runs the scripted mock worker in `tests/fixtures/mock_swarm_nanocode.py` on the sample repo.
+/// `script` is the JSON leg script; `verifier` is the mock verifier's reply mode.
+fn run_swarm_arm(
+    root: &Path,
+    script: &str,
+    verifier: &str,
+    extra: &[&str],
+) -> (PathBuf, PathBuf, std::process::Output) {
+    fs::create_dir_all(root).expect("create arm root");
+    let repo = stage_sample_repo(root);
+    let dump = root.join("dump");
+    fs::create_dir_all(&dump).expect("create dump dir");
+    let mock_nc = root.join("mock_swarm_nanocode.py");
+    write_executable(&mock_nc, include_str!("fixtures/mock_swarm_nanocode.py"));
+    let mut args = vec![
+        "--cd",
+        repo.to_str().unwrap(),
+        "--nc",
+        mock_nc.to_str().unwrap(),
+        "--keep",
+        "solver.py",
+        "--eval",
+        SAMPLE_EVAL,
+        "--min",
+        "--unit",
+        "cycles",
+        "--no-referee",
+        "--no-hint",
+        "--yes",
+    ];
+    args.extend_from_slice(extra);
+    args.push("Minimize cycles in solver.py");
+    let out = Command::new(env!("CARGO_BIN_EXE_nanoflush"))
+        .env("NANOFLUSH_TEST_SCRIPT", script)
+        .env("NANOFLUSH_TEST_VERIFIER", verifier)
+        .env("NANOFLUSH_TEST_DUMP", &dump)
+        .args(&args)
+        .output()
+        .expect("run swarm arm");
+    (repo, dump, out)
+}
+
+fn read_json_file(path: &Path) -> Value {
+    serde_json::from_str(&fs::read_to_string(path).expect("read json file")).expect("parse json")
+}
+
+/// Event, leg, mechanism, score and "has an error" of one `archive.jsonl` line.
+type ArchiveRow = (String, u64, Option<String>, Option<f64>, bool);
+
+const ARCHIVE_SCRIPT: &str = r#"[
+  [{"cycles": 900, "mech": "Loop   Unrolling"},
+   {"cycles": 800, "mech": "table lookup", "answer": 41},
+   {"cycles": 950}],
+  [{"cycles": 700, "mech": "loop unrolling"}]
+]"#;
+
+#[test]
+fn archive_flag_records_every_candidate_by_mechanism_and_feeds_a_digest_to_each_leg() {
+    let root = make_temp_dir("archive");
+
+    // Without --archive nothing is recorded and no kit is staged; `--mechanism` is still accepted.
+    let (repo, dump, out) = run_swarm_arm(
+        &root.join("default"),
+        ARCHIVE_SCRIPT,
+        "keep",
+        &["--legs", "2"],
+    );
+    assert_run_ok(&out);
+    assert!(!repo.join(".nanoflush/archive.jsonl").exists());
+    assert!(!repo.join(".nanoflush/archive").exists());
+    assert_eq!(
+        read_json_file(&dump.join("kit-0.json")),
+        serde_json::json!({})
+    );
+    let default_prompt = fs::read_to_string(dump.join("prompt-0.txt")).unwrap();
+    assert!(!default_prompt.contains("Archive:"));
+    assert_eq!(
+        read_status_json(&repo)["incumbent_score"].as_f64(),
+        Some(700.0)
+    );
+
+    let (repo, dump, out) = run_swarm_arm(
+        &root.join("archive"),
+        ARCHIVE_SCRIPT,
+        "keep",
+        &["--legs", "2", "--archive"],
+    );
+    assert_run_ok(&out);
+    assert_eq!(
+        read_status_json(&repo)["incumbent_score"].as_f64(),
+        Some(700.0)
+    );
+
+    let records = read_json_lines(&repo.join(".nanoflush/archive.jsonl"));
+    let summary: Vec<ArchiveRow> = records
+        .iter()
+        .map(|rec| {
+            (
+                rec["event"].as_str().unwrap().to_owned(),
+                rec["leg"].as_u64().unwrap(),
+                rec["mechanism"].as_str().map(str::to_owned),
+                rec["score"].as_f64(),
+                rec.get("error").is_some(),
+            )
+        })
+        .collect();
+    let lbl = |text: &str| Some(text.to_owned());
+    assert_eq!(
+        summary,
+        vec![
+            (
+                "candidate".to_owned(),
+                1,
+                lbl("loop unrolling"),
+                Some(900.0),
+                false
+            ),
+            ("candidate".to_owned(), 1, lbl("table lookup"), None, true),
+            ("candidate".to_owned(), 1, None, Some(950.0), false),
+            ("verdict".to_owned(), 1, None, Some(900.0), false),
+            (
+                "candidate".to_owned(),
+                2,
+                lbl("loop unrolling"),
+                Some(700.0),
+                false
+            ),
+            ("verdict".to_owned(), 2, None, Some(700.0), false),
+        ]
+    );
+    assert!(
+        records[1]["error"]
+            .as_str()
+            .unwrap()
+            .contains("wrong answer")
+    );
+    assert_eq!(
+        records[3]["hash"], records[0]["hash"],
+        "verdict names the leg's best candidate"
+    );
+    assert_eq!(records[3]["promoted"].as_bool(), Some(true));
+    assert_eq!(records[3]["gate_rejected"].as_bool(), Some(false));
+
+    // Every distinct candidate keeps its files, the failed one included.
+    for (idx, cycles) in [(0, "900"), (1, "800"), (2, "950"), (4, "700")] {
+        let file = repo
+            .join(".nanoflush/archive")
+            .join(records[idx]["hash"].as_str().unwrap())
+            .join("solver.py");
+        assert!(
+            fs::read_to_string(&file).unwrap().contains(cycles),
+            "{}",
+            file.display()
+        );
+    }
+
+    // Leg 1 sees an empty digest; leg 2 sees leg 1's candidates grouped by mechanism.
+    let kit1 = read_json_file(&dump.join("kit-0.json"));
+    assert!(
+        kit1["ARCHIVE.md"]
+            .as_str()
+            .unwrap()
+            .contains("No candidate has been evaluated yet.")
+    );
+    let kit2 = read_json_file(&dump.join("kit-1.json"));
+    let digest = kit2["ARCHIVE.md"].as_str().unwrap();
+    for row in [
+        "| loop unrolling | 1 | 0 | 900 | 1 | 0 |",
+        "| unlabelled | 1 | 0 | 950 | 0 | 0 |",
+        "| table lookup | 1 | 1 | - | 0 | 0 |",
+    ] {
+        assert!(digest.contains(row), "missing {row:?} in:\n{digest}");
+    }
+    assert!(
+        digest.find("loop unrolling").unwrap() < digest.find("table lookup").unwrap(),
+        "rows are ordered best first"
+    );
+
+    // The prompt is the default prompt plus the kit and archive paragraphs.
+    let prompt = fs::read_to_string(dump.join("prompt-0.txt")).unwrap();
+    let added = prompt
+        .strip_prefix(default_prompt.as_str())
+        .expect("default prompt is a prefix");
+    assert!(
+        added.starts_with("\n\nKit: the read-only folder `kit/`"),
+        "{added}"
+    );
+    assert!(added.contains("(`kit/ARCHIVE.md`)"), "{added}");
+    assert!(
+        added.contains("\n\nArchive: `kit/ARCHIVE.md` lists every mechanism"),
+        "{added}"
+    );
+    assert!(
+        added.contains("nanoclimb-eval --mechanism \"short name\""),
+        "{added}"
+    );
+    let (_, legs) = read_history(&repo);
+    assert_eq!(legs[0]["kit_files"].as_u64(), Some(1));
+
+    // The digest sits next to a user kit; a kit that already has ARCHIVE.md is refused.
+    let kit_dir = root.join("user-kit");
+    fs::create_dir_all(&kit_dir).unwrap();
+    fs::write(kit_dir.join("NOTES.md"), "notes\n").unwrap();
+    let (_, dump, out) = run_swarm_arm(
+        &root.join("with-kit"),
+        ARCHIVE_SCRIPT,
+        "keep",
+        &[
+            "--legs",
+            "1",
+            "--archive",
+            "--kit",
+            kit_dir.to_str().unwrap(),
+        ],
+    );
+    assert_run_ok(&out);
+    let kit = read_json_file(&dump.join("kit-0.json"));
+    assert_eq!(kit["NOTES.md"].as_str(), Some("notes\n"));
+    assert!(kit.get("ARCHIVE.md").is_some());
+    fs::write(kit_dir.join("ARCHIVE.md"), "mine\n").unwrap();
+    let (_, _, out) = run_swarm_arm(
+        &root.join("kit-clash"),
+        ARCHIVE_SCRIPT,
+        "keep",
+        &[
+            "--legs",
+            "1",
+            "--archive",
+            "--kit",
+            kit_dir.to_str().unwrap(),
+        ],
+    );
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("already contains `ARCHIVE.md`"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    drop(remove_tree_force(&root));
+}
