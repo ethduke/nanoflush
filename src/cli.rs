@@ -87,6 +87,7 @@ options:
       --hint-first-leg             generate a stretch target on leg 1 as well (useful when starting from pre-optimized seeds)
       --eval-timeout SECS          per-evaluation timeout in seconds (default: 300)
       --leg-timeout SECS           per-leg wall-clock safety limit in seconds (default: 7200)
+      --kit DIR                    [nanoflush] copy DIR read-only into every fresh leg workspace as kit/ and mention it in the worker prompt
       --no-apply                   do not copy new record submissions back into workspace
       --reinit                     re-initialize .nanoflush/plan.json even if it already exists
   -y, --yes                        start optimization legs immediately after setup without prompting
@@ -370,6 +371,7 @@ const fn common_allowed_flags() -> &'static [&'static str] {
         "unit",
         "eval-timeout",
         "leg-timeout",
+        "kit",
     ]
 }
 
@@ -619,6 +621,12 @@ fn execute_legs(
     if leg_timeout_secs == 0 {
         return Err(Error::Usage("--leg-timeout must be >= 1".to_owned()));
     }
+    let kit_dir = parsed
+        .one("kit")?
+        .map(|raw| {
+            fs::canonicalize(&raw).map_err(|err| Error::io("resolve --kit directory", &raw, err))
+        })
+        .transpose()?;
 
     run_research_loop(
         &RunOptions {
@@ -641,6 +649,7 @@ fn execute_legs(
             context_window_override,
             leg_timeout_secs,
             apply_to_workspace: !parsed.flag("no-apply"),
+            kit_dir: kit_dir.as_deref(),
         },
         plan,
         state,

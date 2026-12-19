@@ -2214,3 +2214,233 @@ emit(seq + 1, "run.completed", {"status":"completed","cost_usd":5.0})
 
     drop(remove_tree_force(&root));
 }
+
+fn write_executable(path: &Path, body: &str) {
+    fs::write(path, body).expect("write executable script");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod script");
+    }
+}
+
+/// Mock `nanocode` for the `--kit` test: dumps each worker prompt plus what it can see of `kit/`
+/// into `<dump_dir>/leg-<n>.json`, then improves `solver.py` by one fixed step per leg.
+fn kit_audit_mock_script(dump_dir: &Path) -> String {
+    format!(
+        r#"#!/usr/bin/env python3
+import json, os, re, stat, subprocess, sys
+
+args = sys.argv[1:]
+work_dir = args[args.index("-C") + 1]
+os.chdir(work_dir)
+prompt = sys.stdin.read()
+dump_dir = {dump:?}
+
+def emit(seq, kind, payload):
+    print(json.dumps({{"protocol_version": 1, "request_id": "req-kit", "seq": seq, "type": kind, "payload": payload}}), flush=True)
+
+emit(1, "input.accepted", {{"session_id": f"s-{{os.getpid()}}", "turn_id": "t1", "item_id": "i1", "kind": "prompt"}})
+
+if "numeric stretch goal" in prompt:
+    m = re.search(r"current solution \(([0-9.]+)", prompt)
+    cur = float(m.group(1)) if m else 200.0
+    emit(2, "assistant.message", {{"model_call_index": 1, "text": json.dumps({{"target": round(cur * 0.8), "direction": "below"}})}})
+    emit(3, "run.completed", {{"status": "completed", "cost_usd": 0.01}})
+    sys.exit(0)
+
+seen = {{"prompt": prompt, "kit_exists": os.path.isdir("kit"), "files": {{}}, "dir_modes": {{}}, "write_blocked": None}}
+if seen["kit_exists"]:
+    for root, dirs, files in os.walk("kit"):
+        seen["dir_modes"][root] = stat.S_IMODE(os.stat(root).st_mode)
+        for name in files:
+            full = os.path.join(root, name)
+            seen["files"][full] = {{"mode": stat.S_IMODE(os.stat(full).st_mode), "text": open(full).read()}}
+    try:
+        open("kit/notes.md", "a").write("tampered\n")
+        seen["write_blocked"] = False
+    except OSError:
+        seen["write_blocked"] = True
+
+src = open("solver.py").read()
+leg = 1 if "return 1000" in src else 2
+json.dump(seen, open(os.path.join(dump_dir, f"leg-{{leg}}.json"), "w"))
+new_score = 400 if leg == 1 else 300
+open("solver.py", "w").write(f"def answer():\n    return 42\n\ndef cycles():\n    return {{new_score}}\n")
+# Leg 1 uses upstream's shim name, leg 2 the fork alias: both must reach the same host evaluator.
+subprocess.run(["nanoclimb-eval" if leg == 1 else "nanoflush-eval"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+emit(2, "model.call.completed", {{"call_index": 1, "model": "claude-opus-5-5", "usage": {{"input_tokens": 500, "output_tokens": 50, "cost": 0.25}}}})
+emit(3, "run.completed", {{"status": "completed", "cost_usd": 0.25}})
+"#,
+        dump = dump_dir.to_string_lossy()
+    )
+}
+
+const KIT_GUARD_EVAL: &str = "test ! -e kit && PYTHONPATH=. python3 tests/verify.py";
+
+fn run_kit_audit(
+    root: &Path,
+    kit: Option<&Path>,
+    eval_cmd: &str,
+) -> (PathBuf, std::process::Output) {
+    fs::create_dir_all(root).expect("create arm root");
+    let repo = stage_sample_repo(root);
+    let dump_dir = root.join("dump");
+    fs::create_dir_all(&dump_dir).expect("create dump dir");
+    let mock_nc = root.join("mock_kit_nc.py");
+    write_executable(&mock_nc, &kit_audit_mock_script(&dump_dir));
+    let mut args: Vec<String> = [
+        "--cd",
+        repo.to_str().unwrap(),
+        "--nc",
+        mock_nc.to_str().unwrap(),
+        "--keep",
+        "solver.py",
+        "--eval",
+        eval_cmd,
+        "--min",
+        "--unit",
+        "cycles",
+        "--legs",
+        "2",
+        "--no-referee",
+        "--yes",
+    ]
+    .iter()
+    .map(|&arg| arg.to_owned())
+    .collect();
+    if let Some(dir) = kit {
+        args.push("--kit".to_owned());
+        args.push(dir.to_string_lossy().into_owned());
+    }
+    args.push("Minimize cycles in solver.py".to_owned());
+    let out = Command::new(env!("CARGO_BIN_EXE_nanoflush"))
+        .args(&args)
+        .output()
+        .expect("run kit audit");
+    (repo, out)
+}
+
+fn read_leg_dump(root: &Path, leg: u32) -> Value {
+    let path = root.join("dump").join(format!("leg-{leg}.json"));
+    serde_json::from_slice(&fs::read(&path).expect("read leg dump")).expect("parse leg dump")
+}
+
+#[test]
+fn kit_flag_stages_readonly_kit_in_every_leg_and_default_prompt_is_unchanged() {
+    let root = make_temp_dir("kit");
+    let kit = root.join("my-kit");
+    fs::create_dir_all(kit.join("refs")).unwrap();
+    fs::create_dir_all(kit.join(".git")).unwrap();
+    fs::write(kit.join(".git/HEAD"), "must not be copied\n").unwrap();
+    fs::write(kit.join("notes.md"), "Dead end: lookup tables.\n").unwrap();
+    fs::write(kit.join("refs/bound.txt"), "floor = 50\n").unwrap();
+
+    // Arm A: upstream default (no --kit). Arm B: --kit. `KIT_GUARD_EVAL` makes the evaluator fail
+    // if the kit ever reaches an evaluation tree.
+    let arm_a = root.join("arm-default");
+    let arm_b = root.join("arm-kit");
+    let (repo_a, out_a) = run_kit_audit(&arm_a, None, KIT_GUARD_EVAL);
+    let (repo_b, out_b) = run_kit_audit(&arm_b, Some(&kit), KIT_GUARD_EVAL);
+    for out in [&out_a, &out_b] {
+        assert!(
+            out.status.success(),
+            "kit audit run failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Both arms reach the same score: the kit never reaches an evaluation tree (the evaluator
+    // would exit non-zero on `kit`), and it is not part of the harvested submission.
+    for repo in [&repo_a, &repo_b] {
+        let st = read_status_json(repo);
+        assert_eq!(st["incumbent_score"].as_f64(), Some(300.0));
+        assert!(!repo.join("kit").exists(), "kit leaked into the workspace");
+        assert!(!repo.join(".nanoflush/best/kit").exists());
+    }
+
+    let mut kit_block = String::new();
+    for leg in [1, 2] {
+        let seen_a = read_leg_dump(&arm_a, leg);
+        let seen_b = read_leg_dump(&arm_b, leg);
+        let prompt_a = seen_a["prompt"].as_str().unwrap();
+        let prompt_b = seen_b["prompt"].as_str().unwrap();
+
+        // Default arm: no kit folder, and nothing about a kit in the prompt.
+        assert_eq!(seen_a["kit_exists"].as_bool(), Some(false));
+        assert!(!prompt_a.contains("kit"), "default prompt mentions a kit");
+        assert!(prompt_a.ends_with("do not wrap up early after a modest improvement."));
+
+        // Kit arm: the prompt is the default prompt plus one trailing kit paragraph.
+        let extra = prompt_b
+            .strip_prefix(prompt_a)
+            .expect("kit prompt must extend the default prompt verbatim");
+        assert!(
+            extra.starts_with("\n\nKit: the read-only folder `kit/`"),
+            "{extra}"
+        );
+        assert!(extra.contains("`kit/notes.md`") && extra.contains("`kit/refs/bound.txt`"));
+        kit_block = extra.to_owned();
+
+        // Every fresh leg sees the same read-only copy, minus excluded metadata such as `.git`.
+        assert_eq!(seen_b["kit_exists"].as_bool(), Some(true), "leg {leg}");
+        let files = seen_b["files"].as_object().unwrap();
+        assert_eq!(files.len(), 2, "unexpected kit files: {files:?}");
+        assert_eq!(
+            files["kit/notes.md"]["text"].as_str(),
+            Some("Dead end: lookup tables.\n"),
+            "leg {leg} must not see an earlier leg's tampering"
+        );
+        assert_eq!(
+            files["kit/refs/bound.txt"]["text"].as_str(),
+            Some("floor = 50\n")
+        );
+        #[cfg(unix)]
+        {
+            for file in files.values() {
+                assert_eq!(file["mode"].as_u64(), Some(0o444));
+            }
+            for (dir, mode) in seen_b["dir_modes"].as_object().unwrap() {
+                assert_eq!(mode.as_u64(), Some(0o555), "{dir}");
+            }
+            assert_eq!(seen_b["write_blocked"].as_bool(), Some(true));
+        }
+    }
+    assert!(!kit_block.is_empty());
+    assert_eq!(
+        fs::read_to_string(kit.join("notes.md")).unwrap(),
+        "Dead end: lookup tables.\n"
+    );
+
+    // The ledger records the kit only when it was used.
+    let hist_a = fs::read_to_string(repo_a.join(".nanoflush/history.jsonl")).unwrap();
+    let hist_b = fs::read_to_string(repo_b.join(".nanoflush/history.jsonl")).unwrap();
+    assert!(!hist_a.contains("kit_files"));
+    assert_eq!(hist_b.matches("\"kit_files\":2").count(), 2);
+
+    // Guards: a missing kit directory, and a repository that already has a top-level `kit`.
+    let (_, missing) = run_kit_audit(
+        &root.join("arm-missing"),
+        Some(&root.join("no-such-kit")),
+        KIT_GUARD_EVAL,
+    );
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("--kit"));
+
+    let clash_root = root.join("arm-clash");
+    fs::create_dir_all(clash_root.join("repo/kit")).unwrap();
+    fs::write(clash_root.join("repo/kit/own.txt"), "repo file\n").unwrap();
+    let (_, clash) = run_kit_audit(
+        &clash_root,
+        Some(&kit),
+        "PYTHONPATH=. python3 tests/verify.py",
+    );
+    assert!(!clash.status.success());
+    assert!(
+        String::from_utf8_lossy(&clash.stderr).contains("already has a top-level `kit` entry"),
+        "{}",
+        String::from_utf8_lossy(&clash.stderr)
+    );
+
+    drop(remove_tree_force(&root));
+}

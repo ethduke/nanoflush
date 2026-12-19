@@ -28,8 +28,9 @@ use crate::{
     },
     setup::load_plan,
     workspace::{
-        IsolatedAgentHome, copy_clean_tree, hash_keep_files, overlay_keep_files, remove_tree_force,
-        stage_isolated_agent_home, write_json_atomic,
+        IsolatedAgentHome, KIT_DIR_NAME, copy_clean_tree, hash_keep_files, overlay_keep_files,
+        remove_tree_force, stage_isolated_agent_home, stage_readonly_kit, validate_keep_path,
+        write_json_atomic,
     },
 };
 
@@ -80,6 +81,9 @@ pub struct LegRecord {
     pub stop_reason: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub referee_checks: Vec<RefereeCheckRecord>,
+    /// Number of read-only `--kit` files staged into this leg's workspace (absent without `--kit`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kit_files: Option<u32>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -140,6 +144,8 @@ pub(crate) struct RunOptions<'a> {
     pub(crate) context_window_override: Option<u64>,
     pub(crate) leg_timeout_secs: u64,
     pub(crate) apply_to_workspace: bool,
+    /// `--kit DIR`: curated folder copied read-only into every fresh leg workspace as `kit/`.
+    pub(crate) kit_dir: Option<&'a Path>,
 }
 
 struct SharedPool {
@@ -183,6 +189,7 @@ struct StagedLeg<'a> {
     bin_dir: PathBuf,
     isolated_home: IsolatedAgentHome,
     eval_server: Option<WorkerEvalServer>,
+    kit_files: Option<Vec<String>>,
 }
 
 pub(crate) fn load_or_init_state(
@@ -206,6 +213,7 @@ pub(crate) fn run_research_loop(
     err_out: &mut dyn Write,
 ) -> Result<()> {
     assert!(opts.workers >= 1);
+    validate_kit_option(opts, plan)?;
 
     let worker_count = usize::try_from(opts.workers).unwrap_or(1);
     ensure_islands_initialized(opts, plan, state, worker_count, err_out)?;
@@ -297,6 +305,34 @@ pub(crate) fn run_research_loop(
         state.completed_legs.len()
     )
     .map_err(|err| Error::io("write final summary", Path::new("stderr"), err))
+}
+
+/// Rejects a `--kit` that is not a directory or that would collide with a repository path or a
+/// submission file once staged as `work/kit/`.
+fn validate_kit_option(opts: &RunOptions<'_>, plan: &Plan) -> Result<()> {
+    let Some(kit_dir) = opts.kit_dir else {
+        return Ok(());
+    };
+    if !kit_dir.is_dir() {
+        return Err(Error::Usage(format!(
+            "--kit must name an existing directory: {}",
+            kit_dir.display()
+        )));
+    }
+    if fs::symlink_metadata(opts.state_dir.join("base").join(KIT_DIR_NAME)).is_ok() {
+        return Err(Error::Usage(format!(
+            "--kit is staged as `{KIT_DIR_NAME}/` inside each leg workspace, but the repository \
+             already has a top-level `{KIT_DIR_NAME}` entry"
+        )));
+    }
+    for raw in &plan.keep {
+        if validate_keep_path(raw)?.starts_with(KIT_DIR_NAME) {
+            return Err(Error::Usage(format!(
+                "--kit is staged as `{KIT_DIR_NAME}/`, which collides with submission file {raw}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn ensure_islands_initialized(
@@ -854,6 +890,7 @@ struct ExecutedLeg {
     stop_reason: String,
     referee_checks: Vec<RefereeCheckRecord>,
     verified_best: Option<(f64, PathBuf, u64)>,
+    kit_files: Option<u32>,
 }
 
 fn execute_assigned_leg(
@@ -908,6 +945,7 @@ fn execute_assigned_leg(
                 stop_reason: "budget_reached".to_owned(),
                 referee_checks: Vec::new(),
                 verified_best: None,
+                kit_files: None,
             });
         }
     }
@@ -922,6 +960,7 @@ fn execute_assigned_leg(
             stop_reason: "budget_reached".to_owned(),
             referee_checks: Vec::new(),
             verified_best: None,
+            kit_files: None,
         });
     }
     let island_id = u32::try_from(assignment.island_idx + 1).unwrap_or(u32::MAX);
@@ -934,7 +973,7 @@ fn execute_assigned_leg(
         live_budget: live_budget.cloned(),
     };
     let mut staged = stage_clean_leg(
-        opts.state_dir,
+        opts,
         plan,
         assignment,
         chosen_model,
@@ -985,6 +1024,10 @@ fn execute_assigned_leg(
         stop_reason,
         referee_checks,
         verified_best,
+        kit_files: staged
+            .kit_files
+            .as_ref()
+            .map(|files| u32::try_from(files.len()).unwrap_or(u32::MAX)),
     })
 }
 
@@ -1188,6 +1231,7 @@ fn complete_assigned_leg(
         spent_usd: executed.total_leg_spent,
         stop_reason: executed.stop_reason,
         referee_checks: executed.referee_checks,
+        kit_files: executed.kit_files,
     };
 
     guard.state.completed_legs.push(record.clone());
@@ -1264,7 +1308,7 @@ fn choose_leg_model(models: &[String], leg_index: u32) -> Option<&str> {
 }
 
 fn stage_clean_leg<'a>(
-    state_dir: &Path,
+    opts: &RunOptions<'_>,
     plan: &Plan,
     assignment: &LegAssignment,
     model: Option<&'a str>,
@@ -1273,6 +1317,7 @@ fn stage_clean_leg<'a>(
     pool_logger: PoolEvalLogger,
 ) -> Result<StagedLeg<'a>> {
     let (hint_tier, target) = hint;
+    let state_dir = opts.state_dir;
     let base_dir = state_dir.join("base");
     let leg_root = state_dir
         .join("scratch")
@@ -1289,6 +1334,10 @@ fn stage_clean_leg<'a>(
     let home_root = leg_root.join("agent_home");
     copy_clean_tree(&base_dir, &work_dir, None)?;
     overlay_keep_files(&assignment.seed_dir, &work_dir, &plan.keep)?;
+    let kit_files = opts
+        .kit_dir
+        .map(|kit| stage_readonly_kit(kit, &work_dir.join(KIT_DIR_NAME)))
+        .transpose()?;
     let isolated_home = stage_isolated_agent_home(&home_root)?;
 
     let spec = WorkerEvalSpec {
@@ -1328,6 +1377,7 @@ fn stage_clean_leg<'a>(
         bin_dir,
         isolated_home,
         eval_server,
+        kit_files,
     })
 }
 
@@ -1374,7 +1424,8 @@ fn execute_single_leg_turn(
         referee_spent: NanoUsd::ZERO,
     };
 
-    let initial_prompt = build_worker_prompt(plan, starting_score, ctx.target);
+    let initial_prompt =
+        build_worker_prompt(plan, starting_score, ctx.target, ctx.kit_files.as_deref());
     let pool_watch = live_budget.map(|budget| PoolBudgetWatch {
         budget,
         slot_idx: ctx.slot_idx,
@@ -1654,7 +1705,35 @@ fn promote_new_incumbent(opts: &RunOptions<'_>, plan: &Plan, winner_dir: &Path) 
     Ok(())
 }
 
-fn build_worker_prompt(plan: &Plan, starting_score: f64, target: Option<f64>) -> String {
+const KIT_PROMPT_FILES_MAX: usize = 24;
+
+/// Extra prompt paragraph appended only when `--kit` staged a folder into this leg.
+fn build_kit_prompt_block(kit_files: &[String]) -> String {
+    let mut listing = kit_files
+        .iter()
+        .take(KIT_PROMPT_FILES_MAX)
+        .map(|rel| format!("`{KIT_DIR_NAME}/{rel}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if kit_files.len() > KIT_PROMPT_FILES_MAX {
+        listing.push_str(", ...");
+    }
+    if listing.is_empty() {
+        listing.push_str("(empty)");
+    }
+    format!(
+        "\n\nKit: the read-only folder `{KIT_DIR_NAME}/` in your working directory holds curated \
+         reference material for this task ({listing}). Read it before you start. It is not part of \
+         the submission and the evaluator never sees it, so no candidate may import or depend on it."
+    )
+}
+
+fn build_worker_prompt(
+    plan: &Plan,
+    starting_score: f64,
+    target: Option<f64>,
+    kit_files: Option<&[String]>,
+) -> String {
     let files = plan.keep.join(", ");
     let unit = unit_pad(&plan.unit);
     let start_str = format_score(starting_score);
@@ -1675,6 +1754,7 @@ fn build_worker_prompt(plan: &Plan, starting_score: f64, target: Option<f64>) ->
         ),
     };
 
+    let kit_block = kit_files.map(build_kit_prompt_block).unwrap_or_default();
     format!(
         "Task: {}\n\n\
          Submission file(s): `{files}` (current verified score: {start_str}{unit}).\n\n\
@@ -1689,7 +1769,7 @@ fn build_worker_prompt(plan: &Plan, starting_score: f64, target: Option<f64>) ->
            rely on temporary helper files.\n\
          - Feel free to build fast diagnostics, explore structural tradeoffs, or completely \
            rethink the architecture and data layout from scratch—do not wrap up early after a \
-           modest improvement.",
+           modest improvement.{kit_block}",
         plan.goal,
     )
 }

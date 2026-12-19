@@ -6,7 +6,7 @@
 >
 > | Fork flag | Default | What it switches on |
 > | :--- | :--- | :--- |
-> | _(none yet — see [`ROADMAP.md`](ROADMAP.md))_ | | |
+> | `--kit DIR` | — | Copies `DIR` read-only (`0444` files, `0555` dirs) into every fresh leg workspace as `kit/`, next to the seeded submission, and appends one paragraph naming its files to the worker prompt. Re-read from `DIR` at each leg start. The kit never reaches an evaluation tree or `best/`. Each leg's ledger record gets `kit_files`. |
 >
 > **What the rename changed.** The crate, library and binary are `nanoflush`; the default state directory is `.nanoflush/` (so an upstream `nanoclimb` run and a `nanoflush` run can share one repository without touching each other's state; `.nanoclimb/` is still excluded from worker copies); log lines are prefixed `nanoflush:`; `$NANOFLUSH_NC` is read before `$NANOCLIMB_NC`. Everything a worker or an evaluator sees is unchanged: the in-leg shim is still `nanoclimb-eval` (also reachable as `nanoflush-eval` and `nc-eval`), the worker prompt is byte-identical, evaluators may still print `NANOCLIMB_SCORE=<num>` (or `NANOFLUSH_SCORE=<num>`), and `$NANOCLIMB_WORKER_SLOT` / `$NANOCLIMB_VERIFY` are still set.
 

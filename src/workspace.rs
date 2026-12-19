@@ -25,6 +25,8 @@ const ALWAYS_EXCLUDED: [&str; 13] = [
     "nohup.out",
     "runner.exit",
 ];
+/// Name of the read-only folder that `--kit` stages inside every fresh leg `work/` directory.
+pub(crate) const KIT_DIR_NAME: &str = "kit";
 const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0100_0000_01b3;
 
@@ -357,6 +359,42 @@ pub(crate) fn copy_clean_tree(from: &Path, to: &Path, state_dir: Option<&Path>) 
     }
     Ok(())
 }
+
+/// Copies the curated `--kit` folder into `dest` (a path inside a fresh leg workspace) and seals it
+/// read-only (`0444` files, `0555` directories). Returns the sorted relative paths of the regular
+/// files that were staged so the worker prompt can list them.
+pub(crate) fn stage_readonly_kit(kit_src: &Path, dest: &Path) -> Result<Vec<String>> {
+    if fs::symlink_metadata(dest).is_ok() {
+        return Err(Error::PlanInvalid(format!(
+            "--kit cannot be staged: the workspace already contains `{KIT_DIR_NAME}`"
+        )));
+    }
+    copy_clean_tree(kit_src, dest, None)?;
+    let entries = scan_clean_entries(dest, None)?;
+    let mut files = Vec::new();
+    for (rel, kind) in &entries {
+        if matches!(kind, EntryKind::File(_)) {
+            set_readonly_file_impl(&dest.join(rel));
+            files.push(rel.to_string_lossy().replace('\\', "/"));
+        }
+    }
+    for (rel, kind) in entries.iter().rev() {
+        if matches!(kind, EntryKind::Directory(_)) {
+            seal_dir_readonly(&dest.join(rel));
+        }
+    }
+    seal_dir_readonly(dest);
+    Ok(files)
+}
+
+#[cfg(unix)]
+fn seal_dir_readonly(path: &Path) {
+    use std::os::unix::fs::PermissionsExt as _;
+    drop(fs::set_permissions(path, fs::Permissions::from_mode(0o555)));
+}
+
+#[cfg(not(unix))]
+fn seal_dir_readonly(_path: &Path) {}
 
 fn scan_clean_entries(
     root: &Path,
