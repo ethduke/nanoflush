@@ -1,0 +1,51 @@
+# Cheap trial on the noisy toy task (same schedule, score jittered by 2% per read).
+# This is the one where the review fixes can show: the presets keep their 1% bar and 4 paired reads.
+# 9 runs of at most $3: at most $27.
+#   python3 experiments/run_arms.py build experiments/arms.toy-noisy.toml
+#   python3 experiments/run_arms.py plan  experiments/arms.toy-noisy.toml
+#   python3 experiments/run_arms.py run   experiments/arms.toy-noisy.toml --max-spend 27
+#   python3 experiments/run_arms.py plot  experiments/arms.toy-noisy.toml
+# Needs `nanocode` on PATH (or set agent.nc to its path) and its API credentials.
+
+out = "out/toy-noisy"
+
+[task]
+workspace = "../examples/toy-schedule-noisy"
+keep = ["schedule.py"]
+eval = "python3 eval.py"
+direction = "min"
+unit = "cycles"
+goal = "Minimize VLIW clock cycles for n=64 in schedule.py"
+kit = "kits/toy-schedule"
+
+[agent]
+nc = "nanocode"
+model = "claude-haiku-5-5"       # cheap on purpose; any model nanocode accepts works
+extra_flags = []
+
+[score]
+final_reads = 9
+
+[[tier]]
+name = "solo"
+workers = 1
+budget_usd = 3
+runs = 3
+
+[[arm]]
+name = "nanoclimb"
+label = "nanoclimb (base we forked from)"
+commit = "bd6ecb1"
+flags = []
+
+[[arm]]
+name = "before-review"
+label = "nanoflush before the review"
+commit = "fac7552"
+flags = ["--method", "fork-and-flush,swarm-evolve", "--kit", "{kit}"]
+
+[[arm]]
+name = "after-review"
+label = "nanoflush after the review"
+commit = "233403b"
+flags = ["--method", "fork-and-flush,swarm-evolve", "--kit", "{kit}", "--noise-reads", "5"]

@@ -60,3 +60,15 @@ Each plotted point is the median over a tier's runs; the faint dots are the sing
 - **Before against after the review** differ mostly in how they handle a noisy evaluator. On a
   deterministic task expect them to be close; a few runs per arm will not separate them.
 - **The Fork-and-Flush preset needs a kit folder** (`task.kit`).
+
+## Ready-made configs
+
+| Config | Task | Most it can spend | State |
+| :--- | :--- | :--- | :--- |
+| `arms.toy.toml` | `examples/toy-schedule` (deterministic, 448 cycles to start) | $27 | ready |
+| `arms.toy-noisy.toml` | `examples/toy-schedule-noisy` (2% jitter per read) | $27 | ready |
+| `arms.vliw.toml` | Anthropic's VLIW SIMD challenge | $1,200 pilot | three `TODO` lines: task checkout, evaluator command, kit |
+
+The toy configs use `kits/toy-schedule/`, which states the simulated machine's rules and nothing
+about how to schedule. The noisy one keeps the presets' 1% bar and 4 paired reads, so it is the
+one where the builds before and after the review can differ.
