@@ -1,4 +1,7 @@
-//! `NanoClimb`: automated clean-reset, qualitative Two-Gate plateau-referee, and asynchronous
+//! `nanoflush`: a local fork of [`nanoclimb`](https://github.com/paradigmxyz/nanoclimb) that adds
+//! opt-in Fork-and-Flush search rules as flags; with none set it behaves like upstream.
+//!
+//! Upstream description — `NanoClimb`: automated clean-reset, qualitative Two-Gate plateau-referee, and asynchronous
 //! parallel swarm optimization runner built on [`nanocode`](https://github.com/nanocodexyz/nanocode).
 //!
 //! `NanoClimb` packages an empirical optimization loop for problems with an objective numeric score:

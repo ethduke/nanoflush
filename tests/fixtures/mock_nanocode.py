@@ -32,7 +32,7 @@ while i < len(args):
     else:
         i += 1
 
-assert no_codesign, f"nanoclimb should pass --no-codesign by default, got args={args}"
+assert no_codesign, f"nanoflush should pass --no-codesign by default, got args={args}"
 is_worker_turn = os.environ.get("NC_WORKER_SLOT") is not None
 if is_worker_turn:
     assert not ephemeral, "Worker turns run inside disposable per-leg NANOCODE_HOME without --ephemeral so --resume works!"
@@ -50,9 +50,9 @@ else:
 os.chdir(work_dir)
 prompt = sys.stdin.read()
 
-# Invariant 1: No .git, .nanoclimb, or .claude directory may leak into a clean workspace copy.
+# Invariant 1: No .git, .nanoflush, or .claude directory may leak into a clean workspace copy.
 assert not os.path.exists(".git"), ".git leaked into agent workspace"
-assert not os.path.exists(".nanoclimb"), ".nanoclimb leaked into agent workspace"
+assert not os.path.exists(".nanoflush"), ".nanoflush leaked into agent workspace"
 assert not os.path.exists(".claude"), ".claude leaked into agent workspace"
 
 # Invariant 2: NANOCODE_HOME and CLAUDE_CONFIG_DIR must be isolated per leg (zero persistent memory across resets!).

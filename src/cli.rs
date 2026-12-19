@@ -45,22 +45,22 @@ const BOOLEAN_FLAGS: [&str; 14] = [
     "codesign",
 ];
 
-const VERSION_BANNER: &str = concat!("nanoclimb ", env!("CARGO_PKG_VERSION"));
+const VERSION_BANNER: &str = concat!("nanoflush ", env!("CARGO_PKG_VERSION"));
 
 const HELP: &str = "\
-nanoclimb: automated clean-reset & parallel swarm optimization runner for nanocode
+nanoflush: automated clean-reset & parallel swarm optimization runner for nanocode
 
 usage:
-  nanoclimb [OPTIONS] [GOAL...]         setup (if needed) and run dynamic clean-reset legs
-  nanoclimb init [OPTIONS] [GOAL...]    initialize .nanoclimb/plan.json (deterministic when --keep/--eval/--min|max given)
-  nanoclimb run [OPTIONS]               run single-agent or multi-worker swarm legs from .nanoclimb/plan.json
-  nanoclimb eval [OPTIONS]              evaluate workspace (or --best) submission in a clean copy
-  nanoclimb status [OPTIONS]            print JSON status of incumbent best, slots, and completed legs
+  nanoflush [OPTIONS] [GOAL...]         setup (if needed) and run dynamic clean-reset legs
+  nanoflush init [OPTIONS] [GOAL...]    initialize .nanoflush/plan.json (deterministic when --keep/--eval/--min|max given)
+  nanoflush run [OPTIONS]               run single-agent or multi-worker swarm legs from .nanoflush/plan.json
+  nanoflush eval [OPTIONS]              evaluate workspace (or --best) submission in a clean copy
+  nanoflush status [OPTIONS]            print JSON status of incumbent best, slots, and completed legs
 
 options:
   -C, --cd DIR                     workspace root directory (default: .)
-      --state-dir DIR              harness state directory (default: <workspace>/.nanoclimb)
-      --nc BIN                     nanocode binary path (default: $NANOCLIMB_NC, nanocode, or nc)
+      --state-dir DIR              harness state directory (default: <workspace>/.nanoflush)
+      --nc BIN                     nanocode binary path (default: $NANOFLUSH_NC, nanocode, or nc)
       --model MODEL                worker/referee/hint model (repeatable to round-robin across legs)
       --setup-model MODEL          model for the upfront Setup Agent if needed (default: first --model)
       --thinking LEVEL             thinking level forwarded to worker nanocode exec
@@ -88,7 +88,7 @@ options:
       --eval-timeout SECS          per-evaluation timeout in seconds (default: 300)
       --leg-timeout SECS           per-leg wall-clock safety limit in seconds (default: 7200)
       --no-apply                   do not copy new record submissions back into workspace
-      --reinit                     re-initialize .nanoclimb/plan.json even if it already exists
+      --reinit                     re-initialize .nanoflush/plan.json even if it already exists
   -y, --yes                        start optimization legs immediately after setup without prompting
   -V, --version                    print version banner
   -h, --help                       print this help text";
@@ -159,14 +159,14 @@ impl ParsedArgs {
         for key in self.flags.keys() {
             if !allowed_flags.contains(&key.as_str()) {
                 return Err(Error::Usage(format!(
-                    "unknown or unsupported option --{key}; see nanoclimb --help"
+                    "unknown or unsupported option --{key}; see nanoflush --help"
                 )));
             }
         }
         for key in self.bools.keys() {
             if key != "help" && key != "version" && !allowed_bools.contains(&key.as_str()) {
                 return Err(Error::Usage(format!(
-                    "option --{key} is not supported for this subcommand; see nanoclimb --help"
+                    "option --{key} is not supported for this subcommand; see nanoflush --help"
                 )));
             }
         }
@@ -286,13 +286,13 @@ pub fn main_entry() -> ExitCode {
     match dispatch(args, &mut stdout, &mut stderr) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            drop(writeln!(stderr, "nanoclimb: {err}"));
+            drop(writeln!(stderr, "nanoflush: {err}"));
             ExitCode::FAILURE
         }
     }
 }
 
-/// Parses CLI arguments and executes the requested `nanoclimb` subcommand.
+/// Parses CLI arguments and executes the requested `nanoflush` subcommand.
 ///
 /// # Errors
 ///
@@ -408,7 +408,7 @@ fn resolve_paths(parsed: &ParsedArgs) -> Result<(PathBuf, PathBuf)> {
         .map_err(|err| Error::io("resolve workspace --cd", &raw_cd, err))?;
     let state_dir = match parsed.one("state-dir")? {
         Some(custom) => PathBuf::from(custom),
-        None => workspace.join(".nanoclimb"),
+        None => workspace.join(".nanoflush"),
     };
     Ok((workspace, state_dir))
 }
@@ -434,8 +434,8 @@ fn cmd_run(parsed: &ParsedArgs, err_out: &mut dyn Write) -> Result<()> {
     parsed.allow(common_allowed_flags(), run_allowed_bools())?;
     if parsed.words.len() > 1 {
         return Err(Error::Usage(
-            "`nanoclimb run` takes no positional arguments; \
-             pass GOAL to `init` or default `nanoclimb`"
+            "`nanoflush run` takes no positional arguments; \
+             pass GOAL to `init` or default `nanoflush`"
                 .to_owned(),
         ));
     }
@@ -662,7 +662,7 @@ fn cmd_eval(parsed: &ParsedArgs, out: &mut dyn Write) -> Result<()> {
     parsed.allow(&["cd", "state-dir", "eval-timeout"], &["best"])?;
     if parsed.words.len() > 1 {
         return Err(Error::Usage(
-            "`nanoclimb eval` takes no positional arguments (evaluates workspace or --best)"
+            "`nanoflush eval` takes no positional arguments (evaluates workspace or --best)"
                 .to_owned(),
         ));
     }
@@ -702,7 +702,7 @@ fn cmd_status(parsed: &ParsedArgs, out: &mut dyn Write) -> Result<()> {
     parsed.allow(&["cd", "state-dir"], &[])?;
     if parsed.words.len() > 1 {
         return Err(Error::Usage(
-            "`nanoclimb status` takes no positional arguments".to_owned(),
+            "`nanoflush status` takes no positional arguments".to_owned(),
         ));
     }
     let (_workspace, state_dir) = resolve_paths(parsed)?;
@@ -755,7 +755,7 @@ fn print_plan_summary(
     };
     writeln!(
         err_out,
-        "nanoclimb: plan saved to {} (setup {}):\n  \
+        "nanoflush: plan saved to {} (setup {}):\n  \
          goal:         {}\n  \
          keep:         {}\n  \
          baseline:     {}{unit} ({})\n  \

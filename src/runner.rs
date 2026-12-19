@@ -288,7 +288,7 @@ pub(crate) fn run_research_loop(
 
     writeln!(
         err_out,
-        "nanoclimb: finished (workers={}, mode={}) · best score = {}{} · total spend = {} across {} leg(s)",
+        "nanoflush: finished (workers={}, mode={}) · best score = {}{} · total spend = {} across {} leg(s)",
         opts.workers,
         opts.swarm_mode,
         format_score(state.incumbent_score),
@@ -324,7 +324,7 @@ fn ensure_islands_initialized(
         let h = hash_keep_files(seed_dir, &plan.keep).unwrap_or(0);
         writeln!(
             err_out,
-            "nanoclimb: verified external seed #{idx} ({}) -> {}{}",
+            "nanoflush: verified external seed #{idx} ({}) -> {}{}",
             seed_dir.display(),
             format_score(eval.score),
             unit_pad(&plan.unit)
@@ -392,7 +392,7 @@ fn max_numbered_entry(dir: &Path, prefix: &str, suffix: &str) -> u32 {
         .unwrap_or(0)
 }
 
-/// Hot-reloads `total_budget_usd` from `.nanoclimb/plan.json` on each leg acquisition so a
+/// Hot-reloads `total_budget_usd` from `.nanoflush/plan.json` on each leg acquisition so a
 /// running pool's budget can be bumped live via JSON edit without draining or parking sibling slots.
 fn live_total_budget_cap(opts: &RunOptions<'_>, initial_plan: &Plan) -> Option<NanoUsd> {
     if let Ok(disk_plan) = load_plan(opts.state_dir)
@@ -455,7 +455,7 @@ fn run_worker_slot(
                     let mut stderr = std::io::stderr();
                     drop(writeln!(
                         stderr,
-                        "nanoclimb: warning: worker slot {:02} leg {:02} failed before making progress ({err}); retrying after {delay_ms}ms [{consecutive_failures}/{MAX_SLOT_RETRY_STREAK}]",
+                        "nanoflush: warning: worker slot {:02} leg {:02} failed before making progress ({err}); retrying after {delay_ms}ms [{consecutive_failures}/{MAX_SLOT_RETRY_STREAK}]",
                         slot_idx + 1,
                         assignment.leg_number
                     ));
@@ -738,7 +738,7 @@ fn verify_and_promote_inflight_candidates(
             let unit = unit_pad(&plan.unit);
             drop(writeln!(
                 stderr,
-                "nanoclimb: live seed promotion from in-flight leg {:02} (island {:02}) -> NEW GLOBAL BEST {}{unit}",
+                "nanoflush: live seed promotion from in-flight leg {:02} (island {:02}) -> NEW GLOBAL BEST {}{unit}",
                 cand.inflight_leg,
                 cand.owner_slot + 1,
                 format_score(new_best),
@@ -1027,7 +1027,7 @@ fn log_leg_start(
     let mut stderr = std::io::stderr();
     drop(writeln!(
         stderr,
-        "nanoclimb: leg {:02} (island {:02}) start · seed = {}{unit} · {hint_label}{ref_note} · cap = {}",
+        "nanoflush: leg {:02} (island {:02}) start · seed = {}{unit} · {hint_label}{ref_note} · cap = {}",
         assignment.leg_number,
         assignment.island_idx + 1,
         format_score(assignment.starting_score),
@@ -1245,7 +1245,7 @@ fn log_leg_done(plan: &Plan, record: &LegRecord, incumbent_now: f64) {
     let mut stderr = std::io::stderr();
     drop(writeln!(
         stderr,
-        "nanoclimb: leg {:02} (island {:02}) done ({}, {}, {} ref check(s)) · {} · wiped",
+        "nanoflush: leg {:02} (island {:02}) done ({}, {}, {} ref check(s)) · {} · wiped",
         record.leg,
         record.island,
         record.stop_reason,
@@ -1558,7 +1558,7 @@ fn log_leg_resume(
     let mut stderr = std::io::stderr();
     drop(writeln!(
         stderr,
-        "nanoclimb: leg {:02} (island {:02}) turn {} ended early ({} steps, {}/{}) -> resuming session",
+        "nanoflush: leg {:02} (island {:02}) turn {} ended early ({} steps, {}/{}) -> resuming session",
         ctx.leg_number,
         ctx.island_id,
         turns_executed,

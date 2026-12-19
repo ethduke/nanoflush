@@ -1,24 +1,25 @@
 [package]
-name = "nanoclimb"
+name = "nanoflush"
 version = "0.4.0"
 edition = "2024"
 rust-version = "1.97"
 publish = false
 license = "MIT OR Apache-2.0"
+# Local fork of https://github.com/paradigmxyz/nanoclimb (upstream v0.4.0); not published.
 repository = "https://github.com/paradigmxyz/nanoclimb"
-description = "Automated clean-reset, qualitative plateau-referee, and parallel swarm optimization runner for nanocode"
+description = "nanoflush: a fork of nanoclimb adding opt-in Fork-and-Flush rules (kit, paired-read promotion gate). Automated clean-reset, qualitative plateau-referee, and parallel swarm optimization runner for nanocode"
 
 [[bin]]
-name = "nanoclimb"
+name = "nanoflush"
 path = "src/main.rs"
 bench = false
 
 [lib]
-name = "nanoclimb"
+name = "nanoflush"
 path = "src/lib.rs"
 bench = false
 
-# Uses only serde and serde_json so moving this crate to `bin/nanoclimb` inside the
+# Uses only serde and serde_json so moving this crate to `bin/nanoflush` inside the
 # nanocode workspace requires only switching these fields to `.workspace = true`.
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 serde = { version = "1.0.228", default-features = false, features = ["derive", "std"] }

@@ -1,3 +1,4 @@
 /target
+.nanoflush/
 .nanoclimb/
 .DS_Store

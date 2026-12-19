@@ -5,7 +5,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use nanoclimb::{
+use nanoflush::{
     HintTier, NanoUsd, SwarmMode,
     cost::{StepDigest, TurnTelemetry, default_context_window_tokens},
     dispatch,
@@ -23,7 +23,7 @@ static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 fn make_temp_dir(label: &str) -> PathBuf {
     let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
     let dir = std::env::temp_dir().join(format!(
-        "nanoclimb-test-{label}-{}-{seq}",
+        "nanoflush-test-{label}-{}-{seq}",
         std::process::id()
     ));
     drop(remove_tree_force(&dir));
@@ -92,7 +92,7 @@ fn path_validation_and_score_parsing() {
     assert!(validate_keep_path("/etc/passwd").is_err());
     assert!(validate_keep_path(".git/config").is_err());
     assert!(validate_keep_path(".claude/memory.md").is_err());
-    assert!(validate_keep_path(".nanoclimb/plan.json").is_err());
+    assert!(validate_keep_path(".nanoflush/plan.json").is_err());
     assert!(validate_keep_path(".nc-climb/plan.json").is_err());
     assert!(validate_keep_path(".nc-research/plan.json").is_err());
 
@@ -350,7 +350,7 @@ sys.exit(1)
     }
 
     let started = std::time::Instant::now();
-    let bin = env!("CARGO_BIN_EXE_nanoclimb");
+    let bin = env!("CARGO_BIN_EXE_nanoflush");
     let run_out = Command::new(bin)
         .env("CLAUDE_CONFIG_DIR", &fake_host_claude)
         .args([
@@ -400,7 +400,7 @@ fn end_to_end_nanoclimb_eval_path_checkpoint_sandbox_lockdown_and_token_stall_he
     let mock_nc = root.join("mock_nanocode.py");
     write_mock_nanocode(&mock_nc);
 
-    let bin = env!("CARGO_BIN_EXE_nanoclimb");
+    let bin = env!("CARGO_BIN_EXE_nanoflush");
     // Deterministic init + 3 legs:
     // - Leg 1 (unhinted): evaluates `/tmp/out_of_tree_200.py` via `nanoclimb-eval <path>` without writing
     //   `work/solver.py`, gets killed by +5% referee (score=84 >= 82), and `200.0` is preserved!
@@ -427,10 +427,10 @@ fn end_to_end_nanoclimb_eval_path_checkpoint_sandbox_lockdown_and_token_stall_he
             "Minimize cycles in solver.py",
         ])
         .output()
-        .expect("run nanoclimb binary");
+        .expect("run nanoflush binary");
     assert!(
         run_out.status.success(),
-        "nanoclimb failed:\nstdout:\n{}\nstderr:\n{}",
+        "nanoflush failed:\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&run_out.stdout),
         String::from_utf8_lossy(&run_out.stderr)
     );
@@ -506,7 +506,7 @@ time.sleep(20.0)
     }
 
     let started = std::time::Instant::now();
-    let bin = env!("CARGO_BIN_EXE_nanoclimb");
+    let bin = env!("CARGO_BIN_EXE_nanoflush");
     let out = Command::new(bin)
         .args([
             "--cd",
@@ -547,7 +547,7 @@ fn greedy_vs_isolated_modes_multi_tier_portfolio_and_live_budget_reload() {
     let root = make_temp_dir("e2e-swarm-modes");
     let mock_nc = root.join("mock_nanocode.py");
     write_mock_nanocode(&mock_nc);
-    let bin = env!("CARGO_BIN_EXE_nanoclimb");
+    let bin = env!("CARGO_BIN_EXE_nanoflush");
 
     let seed1 = root.join("seed1");
     let seed2 = root.join("seed2");
@@ -731,7 +731,7 @@ fn live_inflight_seed_promotion_shares_nanoclimb_eval_record_before_leg_ends() {
         .duration_since(std::time::UNIX_EPOCH)
         .expect("clock")
         .as_nanos();
-    let root = std::env::temp_dir().join(format!("nanoclimb-live-promo-{ts}"));
+    let root = std::env::temp_dir().join(format!("nanoflush-live-promo-{ts}"));
     fs::create_dir_all(&root).expect("create test root");
     let repo = stage_sample_repo(&root);
     let mock_nc = root.join("mock_live_promo.py");
@@ -800,7 +800,7 @@ emit(3, "run.completed", {{"status": "completed", "usage": {{"input_tokens": 500
         fs::set_permissions(&mock_nc, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    let bin = env!("CARGO_BIN_EXE_nanoclimb");
+    let bin = env!("CARGO_BIN_EXE_nanoflush");
     let out = Command::new(bin)
         .args([
             "--cd",
@@ -1051,7 +1051,7 @@ fn parallel_direct_tools_telemetry_and_cli_validation_guards() {
         );
     }
 
-    // Ensure failed `--budget-usd 0` did NOT corrupt `.nanoclimb/plan.json`:
+    // Ensure failed `--budget-usd 0` did NOT corrupt `.nanoflush/plan.json`:
     let st = read_status_json(&repo);
     assert_eq!(st["baseline_score"].as_f64(), Some(1_000.0));
 
@@ -1137,7 +1137,7 @@ time.sleep(25.0)
     }
 
     let started = std::time::Instant::now();
-    let bin = env!("CARGO_BIN_EXE_nanoclimb");
+    let bin = env!("CARGO_BIN_EXE_nanoflush");
     let out = Command::new(bin)
         .env("NANOCODE_CLAUDE_ORCHESTRATION", "direct")
         .args([
@@ -1178,7 +1178,7 @@ time.sleep(25.0)
         Some(88.0),
         "best of 6 concurrent `nanoclimb-eval` processes (88.0) must win without TOCTOU clobber!"
     );
-    let pool_eval_log = fs::read_to_string(repo.join(".nanoclimb/eval_events.jsonl"))
+    let pool_eval_log = fs::read_to_string(repo.join(".nanoflush/eval_events.jsonl"))
         .expect("durable pool eval_events.jsonl must be persisted across leg resets");
     let pool_events: Vec<Value> = pool_eval_log
         .lines()
@@ -1187,7 +1187,7 @@ time.sleep(25.0)
     assert_eq!(
         pool_events.len(),
         6,
-        "all 6 concurrent verified nanoclimb-eval calls must be durably logged to .nanoclimb/eval_events.jsonl"
+        "all 6 concurrent verified nanoclimb-eval calls must be durably logged to .nanoflush/eval_events.jsonl"
     );
     assert!(
         pool_events
@@ -1212,7 +1212,7 @@ fn wave2_greedy_tier_bijection_under_out_of_order_completion_and_clean_reinit() 
     let repo = stage_sample_repo(&root);
     let mock_nc = root.join("mock_wave_order_nc.py");
 
-    // 1. Setup-Agent init creates read-only `.nanoclimb/judge/eval.sh`; Wave 1 slots finish in order
+    // 1. Setup-Agent init creates read-only `.nanoflush/judge/eval.sh`; Wave 1 slots finish in order
     //    `slot 1 -> slot 0 -> slot 2` WITHOUT beating baseline (1000) so we test BOTH:
     //    - Leg 2+ / Wave 2 still receives stretch hints even when Wave 1 failed to beat baseline!
     //    - Wave 2 across 3 slots still spans `["bold", "medium", "tight"]` (or stepped-down
@@ -1276,7 +1276,7 @@ emit(2, "run.completed", {"status": "completed", "cost_usd": 0.20})
         fs::set_permissions(&mock_nc, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    let bin = env!("CARGO_BIN_EXE_nanoclimb");
+    let bin = env!("CARGO_BIN_EXE_nanoflush");
     let out1 = Command::new(bin)
         .args([
             "--cd",
@@ -1353,7 +1353,7 @@ emit(2, "run.completed", {"status": "completed", "cost_usd": 0.20})
         legs2[1]["target_hint"].is_f64(),
         "Leg 2 must receive a stretch target even when Leg 1 failed to beat baseline!"
     );
-    let history_lines = fs::read_to_string(repo.join(".nanoclimb/history.jsonl")).unwrap();
+    let history_lines = fs::read_to_string(repo.join(".nanoflush/history.jsonl")).unwrap();
     assert_eq!(
         history_lines.lines().count(),
         2,
@@ -1428,7 +1428,7 @@ time.sleep(5.0)
         fs::set_permissions(&mock_nc, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    let bin = env!("CARGO_BIN_EXE_nanoclimb");
+    let bin = env!("CARGO_BIN_EXE_nanoflush");
     let out = Command::new(bin)
         .args([
             "--cd",
@@ -1606,7 +1606,7 @@ print(json.dumps({"protocol_version":1,"request_id":"rs","seq":3,"type":"run.com
         fs::set_permissions(&mock_nc, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    let bin = env!("CARGO_BIN_EXE_nanoclimb");
+    let bin = env!("CARGO_BIN_EXE_nanoflush");
     let out = Command::new(bin)
         .args([
             "--cd",
@@ -1647,14 +1647,14 @@ print(json.dumps({"protocol_version":1,"request_id":"rs","seq":3,"type":"run.com
 
 #[test]
 fn v4_high_width_swarm_concurrency_live_pool_cap_bar80_and_no_false_island_credit() {
-    // 0. `--version` prints `nanoclimb 0.4.0`.
+    // 0. `--version` prints `nanoflush 0.4.0`.
     let mut v_out = Vec::new();
     let mut v_err = Vec::new();
     dispatch(["--version".to_owned()], &mut v_out, &mut v_err).expect("version flag");
     let v_str = String::from_utf8(v_out).unwrap();
     assert_eq!(
         v_str.trim(),
-        "nanoclimb 0.4.0",
+        "nanoflush 0.4.0",
         "unexpected version banner: {v_str}"
     );
 
@@ -1751,7 +1751,7 @@ else:
     fs::write(repo_wide.join(".nc_drain"), "1").unwrap();
     fs::write(repo_wide.join("nohup.out"), "old log").unwrap();
 
-    let bin = env!("CARGO_BIN_EXE_nanoclimb");
+    let bin = env!("CARGO_BIN_EXE_nanoflush");
     let out_wide = Command::new(bin)
         .args([
             "--cd",
@@ -1969,7 +1969,7 @@ emit(20, "run.completed", {"status": "completed", "cost_usd": 36.0})
 #[test]
 fn no_codesign_default_and_referee_gated_resume_across_premature_worker_halts() {
     let root = make_temp_dir("resume-and-codesign");
-    let bin = env!("CARGO_BIN_EXE_nanoclimb");
+    let bin = env!("CARGO_BIN_EXE_nanoflush");
 
     // 1. Conflicting `--no-codesign` + `--codesign` must fail CLI validation cleanly:
     let repo_opt = stage_sample_repo(&root.join("codesign-opt"));

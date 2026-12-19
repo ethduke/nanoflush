@@ -262,6 +262,8 @@ pub fn parse_score(stdout: &str) -> Option<f64> {
 fn parse_tagged_score(line: &str) -> Option<f64> {
     let lower = line.to_ascii_lowercase();
     for prefix in [
+        "nanoflush_score=",
+        "nanoflush_score:",
         "nanoclimb_score=",
         "nanoclimb_score:",
         "nc_climb_score=",
@@ -513,7 +515,7 @@ impl WorkerEvalServer {
             .map_err(|err| Error::io("create nanoclimb-eval ipc dir", &ipc_dir, err))?;
 
         let exe = std::env::current_exe().map_err(|err| {
-            Error::io("resolve nanoclimb executable", Path::new("nanoclimb"), err)
+            Error::io("resolve nanoflush executable", Path::new("nanoflush"), err)
         })?;
         let exe_clean = exe
             .to_string_lossy()
@@ -524,7 +526,7 @@ impl WorkerEvalServer {
             shell_single_quote(&exe_clean),
             shell_single_quote(&ipc_dir.to_string_lossy()),
         );
-        for shim_name in ["nanoclimb-eval", "nc-eval"] {
+        for shim_name in ["nanoclimb-eval", "nanoflush-eval", "nc-eval"] {
             let shim_path = bin_dir.join(shim_name);
             fs::write(&shim_path, &script)
                 .map_err(|err| Error::io("write nanoclimb-eval shim", &shim_path, err))?;

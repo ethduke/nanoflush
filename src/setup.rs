@@ -95,7 +95,7 @@ pub(crate) fn initialize_research_plan(
 
     writeln!(
         err_out,
-        "nanoclimb: running setup agent to identify submission file(s) and existing test command..."
+        "nanoflush: running setup agent to identify submission file(s) and existing test command..."
     )
     .map_err(|err| Error::io("write setup status", Path::new("stderr"), err))?;
 
@@ -149,7 +149,7 @@ fn initialize_deterministic_plan(
 ) -> Result<(Plan, NanoUsd)> {
     writeln!(
         err_out,
-        "nanoclimb: deterministic init using fixed keep={:?}, direction={direction}, and immutable eval command...",
+        "nanoflush: deterministic init using fixed keep={:?}, direction={direction}, and immutable eval command...",
         opts.keep_override
     )
     .map_err(|err| Error::io("write deterministic setup status", Path::new("stderr"), err))?;
@@ -410,7 +410,7 @@ pub(crate) fn load_plan(state_dir: &Path) -> Result<Plan> {
     let path: PathBuf = state_dir.join("plan.json");
     let bytes = fs::read(&path).map_err(|err| {
         Error::io(
-            "read .nanoclimb/plan.json (run `nanoclimb init` first)",
+            "read .nanoflush/plan.json (run `nanoflush init` first)",
             &path,
             err,
         )

@@ -205,8 +205,9 @@ pub(crate) fn resolve_nanocode_binary(explicit: Option<&Path>) -> PathBuf {
     if let Some(bin) = explicit {
         return bin.to_path_buf();
     }
-    if let Some(from_env) = std::env::var_os("NANOCLIMB_NC")
+    if let Some(from_env) = std::env::var_os("NANOFLUSH_NC")
         .filter(|val| !val.is_empty())
+        .or_else(|| std::env::var_os("NANOCLIMB_NC").filter(|val| !val.is_empty()))
         .or_else(|| std::env::var_os("NC_CLIMB_NC").filter(|val| !val.is_empty()))
     {
         return PathBuf::from(from_env);
@@ -240,7 +241,7 @@ pub(crate) fn run_agent_turn(req: &mut AgentTurnRequest<'_, '_, '_>) -> Result<A
     let started = Instant::now();
     let mut child = command.spawn().map_err(|err| {
         Error::io(
-            "spawn nanocode exec (set --nc or $NANOCLIMB_NC)",
+            "spawn nanocode exec (set --nc or $NANOFLUSH_NC)",
             req.nc_bin,
             err,
         )
@@ -680,7 +681,7 @@ fn log_live_referee_check(
     let mut stderr = std::io::stderr();
     drop(writeln!(
         stderr,
-        "nanoclimb: leg {:02} (island {:02}) referee @{}K tok ({} steps) -> {} ({}/{}{action_tag}) · {}",
+        "nanoflush: leg {:02} (island {:02}) referee @{}K tok ({} steps) -> {} ({}/{}{action_tag}) · {}",
         hook.leg_number,
         hook.island_id,
         record.live_context_tokens / 1_000,

@@ -10,8 +10,10 @@ use crate::error::{Error, Result};
 
 const WALK_DEPTH_MAX: usize = 64;
 const WALK_ENTRIES_MAX: usize = 200_000;
-const ALWAYS_EXCLUDED: [&str; 11] = [
+const ALWAYS_EXCLUDED: [&str; 13] = [
     ".git",
+    ".nanoflush",
+    ".nanoflush_drain",
     ".nanoclimb",
     ".nanoclimb_drain",
     ".nc-climb",
