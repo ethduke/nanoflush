@@ -29,7 +29,8 @@ const DEFAULT_SOLO_LEGS: u32 = 5;
 const DEFAULT_EVAL_TIMEOUT_SECS: u64 = 300;
 const DEFAULT_LEG_TIMEOUT_SECS: u64 = 7_200;
 
-const BOOLEAN_FLAGS: [&str; 17] = [
+const BOOLEAN_FLAGS: [&str; 18] = [
+    "change-rules",
     "verifier",
     "archive",
     "no-hint",
@@ -110,6 +111,9 @@ options:
                                      fork-and-flush  needs --kit; --no-hint, --evals-per-leg 8 (unless a leg budget is given),
                                                      --paired-reads 4, --promote-bar 1
                                      swarm-evolve    --archive, --merge-every 3, --paired-reads 4, --promote-bar 1, --verifier
+      --change-rules               [nanoflush] on a resumed run, accept rule flags that differ from the ones it was started with
+                                   (without rule flags: drop the recorded rules). Rules are recorded in state.json; a resumed
+                                   run with no rule flags reuses them, and one with different flags is refused
       --rules-cmd CMD              [nanoflush] shell command that must exit 0 on a candidate (run in a fresh checkout, like an evaluation)
                                    before it can be promoted; checked before the paired gate
       --verifier                   [nanoflush] with --paired-reads: a candidate that passed the paired reads is also shown to an adversarial
@@ -425,6 +429,7 @@ const fn init_and_auto_allowed_bools() -> &'static [&'static str] {
         "min",
         "max",
         "no-referee",
+        "change-rules",
         "verifier",
         "archive",
         "no-hint",
@@ -441,6 +446,7 @@ const fn run_allowed_bools() -> &'static [&'static str] {
         "yes",
         "no-apply",
         "no-referee",
+        "change-rules",
         "verifier",
         "archive",
         "no-hint",
@@ -668,7 +674,7 @@ fn execute_legs(
     if leg_timeout_secs == 0 {
         return Err(Error::Usage("--leg-timeout must be >= 1".to_owned()));
     }
-    let settings = resolve_fork_settings(parsed)?;
+    let settings = resolve_fork_settings(parsed, state_dir, state, err_out)?;
     if !settings.is_upstream() {
         writeln!(err_out, "nanoflush: rules · {}", settings.describe())
             .map_err(|err| Error::io("write rules summary", Path::new("stderr"), err))?;
@@ -813,11 +819,61 @@ fn fork_settings_from_flags(parsed: &ParsedArgs) -> Result<ForkSettings> {
     })
 }
 
-/// Works out the rules of this run: the flags, with `--method` presets expanded and checked.
-fn resolve_fork_settings(parsed: &ParsedArgs) -> Result<ForkSettings> {
-    let mut settings = fork_settings_from_flags(parsed)?;
-    settings.expand_presets()?;
-    settings.validate()?;
+/// Works out the rules of this run and records them in `state.json`.
+///
+/// - Rule flags given: they are used (presets expanded). If the run was started with different
+///   rules, that is an error unless `--change-rules` is set.
+/// - No rule flag given: a run that was started with rules is resumed with those same rules.
+///
+/// A run with completed legs and no recorded rules was started as upstream, and that counts as
+/// its recorded rules.
+fn resolve_fork_settings(
+    parsed: &ParsedArgs,
+    state_dir: &Path,
+    state: &mut RunState,
+    err_out: &mut dyn Write,
+) -> Result<ForkSettings> {
+    let explicit = fork_settings_from_flags(parsed)?;
+    let change_rules = parsed.flag("change-rules");
+    let recorded = state
+        .fork_settings
+        .clone()
+        .or_else(|| (!state.completed_legs.is_empty()).then(ForkSettings::default));
+    let settings = match recorded {
+        Some(prev) if explicit.is_upstream() && !change_rules => {
+            if !prev.is_upstream() {
+                writeln!(
+                    err_out,
+                    "nanoflush: resuming with the rules this run was started with"
+                )
+                .map_err(|err| Error::io("write rules summary", Path::new("stderr"), err))?;
+            }
+            prev
+        }
+        prev => {
+            let mut given = explicit;
+            given.expand_presets()?;
+            given.validate()?;
+            if let Some(prev) = prev
+                && prev != given
+                && !change_rules
+            {
+                return Err(Error::Usage(format!(
+                    "this run was started with other rules.\n  recorded: {}\n  given:    {}\n\
+                     Repeat the recorded rules, pass no rule flags to reuse them, add \
+                     --change-rules to switch from here on, or use --reinit to start over.",
+                    prev.describe(),
+                    given.describe()
+                )));
+            }
+            given
+        }
+    };
+    let to_record = (!settings.is_upstream()).then(|| settings.clone());
+    if state.fork_settings != to_record {
+        state.fork_settings = to_record;
+        write_json_atomic(&state_dir.join("state.json"), state)?;
+    }
     Ok(settings)
 }
 
@@ -910,6 +966,7 @@ fn cmd_status(parsed: &ParsedArgs, out: &mut dyn Write) -> Result<()> {
         "total_budget_usd": plan.total_budget_usd,
         "total_spent_usd": state.total_spent_usd,
         "evals_used": state.evals_used,
+        "fork_settings": state.fork_settings,
         "islands": state.islands,
         "completed_legs": state.completed_legs,
     });

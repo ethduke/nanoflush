@@ -4026,3 +4026,160 @@ fn method_presets_switch_on_their_bundle_and_explicit_numbers_win() {
 
     drop(remove_tree_force(&root));
 }
+
+/// Resumes the run in `arm_root` (started by [`run_swarm_arm`]) with `nanoflush run`, one more leg.
+fn resume_swarm_arm(arm_root: &Path, script: &str, extra: &[&str]) -> std::process::Output {
+    let repo = arm_root.join("repo");
+    let mock_nc = arm_root.join("mock_swarm_nanocode.py");
+    let mut args = vec![
+        "run",
+        "--cd",
+        repo.to_str().unwrap(),
+        "--nc",
+        mock_nc.to_str().unwrap(),
+        "--no-referee",
+        "--legs",
+        "1",
+    ];
+    args.extend_from_slice(extra);
+    Command::new(env!("CARGO_BIN_EXE_nanoflush"))
+        .env("NANOFLUSH_TEST_SCRIPT", script)
+        .env("NANOFLUSH_TEST_VERIFIER", "keep")
+        .env("NANOFLUSH_TEST_DUMP", arm_root.join("dump"))
+        .args(&args)
+        .output()
+        .expect("resume swarm arm")
+}
+
+const PERSIST_SCRIPT: &str = r#"[
+  [{"cycles": 900, "mech": "a"}],
+  [{"cycles": 800, "mech": "a"}],
+  [{"cycles": 700, "mech": "a"}]
+]"#;
+
+#[test]
+fn fork_rules_are_recorded_reused_on_resume_and_cannot_be_changed_by_accident() {
+    let root = make_temp_dir("persist");
+    let stderr_of = |out: &std::process::Output| String::from_utf8_lossy(&out.stderr).into_owned();
+    let state_of = |repo: &Path| read_json_file(&repo.join(".nanoflush/state.json"));
+
+    // Leg 1 is started with rules; they are recorded in state.json and shown by `status`.
+    let arm = root.join("rules");
+    let (repo, _, out) = run_swarm_arm(
+        &arm,
+        PERSIST_SCRIPT,
+        "keep",
+        &["--legs", "1", "--paired-reads", "2", "--archive"],
+    );
+    assert_run_ok(&out);
+    let recorded = serde_json::json!({"paired_reads": 2, "archive": true, "no_hint": true});
+    assert_eq!(state_of(&repo)["fork_settings"], recorded);
+    assert_eq!(read_status_json(&repo)["fork_settings"], recorded);
+
+    // Leg 2: resumed with no rule flags at all, the recorded rules are in force again.
+    let out = resume_swarm_arm(&arm, PERSIST_SCRIPT, &[]);
+    assert_run_ok(&out);
+    let log = stderr_of(&out);
+    assert!(
+        log.contains("resuming with the rules this run was started with"),
+        "{log}"
+    );
+    assert!(
+        log.contains("rules · no hint · 2 paired reads, bar 0% · archive\n"),
+        "{log}"
+    );
+    let (gates, legs) = read_history(&repo);
+    assert_eq!((gates.len(), legs.len()), (2, 2));
+    assert!(
+        legs[1]["target_hint"].is_null(),
+        "the recorded --no-hint still applies"
+    );
+    let archive = read_json_lines(&repo.join(".nanoflush/archive.jsonl"));
+    assert!(
+        archive
+            .iter()
+            .any(|rec| rec["leg"] == 2 && rec["event"] == "candidate")
+    );
+    assert_eq!(state_of(&repo)["fork_settings"], recorded);
+
+    // Repeating the same rules is fine too, but different ones are refused and nothing runs.
+    let out = resume_swarm_arm(&arm, PERSIST_SCRIPT, &["--paired-reads", "3"]);
+    assert!(!out.status.success());
+    let log = stderr_of(&out);
+    assert!(
+        log.contains("this run was started with other rules."),
+        "{log}"
+    );
+    assert!(
+        log.contains("recorded: no hint · 2 paired reads, bar 0% · archive"),
+        "{log}"
+    );
+    assert!(log.contains("given:    3 paired reads, bar 0%"), "{log}");
+    assert!(log.contains("--change-rules"), "{log}");
+    assert_eq!(read_history(&repo).1.len(), 2);
+    assert_eq!(state_of(&repo)["fork_settings"], recorded);
+
+    // --change-rules switches deliberately; the new rules replace the recorded ones
+    // (the archive is off from here on).
+    let out = resume_swarm_arm(
+        &arm,
+        PERSIST_SCRIPT,
+        &["--paired-reads", "3", "--no-hint", "--change-rules"],
+    );
+    assert_run_ok(&out);
+    let (gates, legs) = read_history(&repo);
+    assert_eq!(legs.len(), 3);
+    assert_eq!(gates[2]["reads_requested"].as_u64(), Some(3));
+    assert_eq!(
+        state_of(&repo)["fork_settings"],
+        serde_json::json!({"paired_reads": 3, "no_hint": true})
+    );
+    assert_eq!(
+        read_status_json(&repo)["incumbent_score"].as_f64(),
+        Some(700.0)
+    );
+
+    // A run started as upstream records nothing, resumes as upstream, and refuses rule flags.
+    let arm = root.join("upstream");
+    let (repo, _, out) =
+        run_budget_arm(&arm, "step", SAMPLE_EVAL, &["--legs", "1", "--no-referee"]);
+    assert_run_ok(&out);
+    assert!(state_of(&repo).get("fork_settings").is_none());
+    let resume = |extra: &[&str]| {
+        let mut args = vec![
+            "run".to_owned(),
+            "--cd".to_owned(),
+            repo.to_str().unwrap().to_owned(),
+            "--nc".to_owned(),
+            arm.join("mock_budget_nanocode.py")
+                .to_str()
+                .unwrap()
+                .to_owned(),
+            "--no-referee".to_owned(),
+            "--legs".to_owned(),
+            "1".to_owned(),
+        ];
+        args.extend(extra.iter().map(|arg| (*arg).to_owned()));
+        Command::new(env!("CARGO_BIN_EXE_nanoflush"))
+            .env("NANOFLUSH_TEST_WORKER_MODE", "step")
+            .env("NANOFLUSH_TEST_DUMP", arm.join("dump"))
+            .args(&args)
+            .output()
+            .expect("resume upstream arm")
+    };
+    let out = resume(&["--paired-reads", "2"]);
+    assert!(!out.status.success());
+    assert!(
+        stderr_of(&out).contains("recorded: none (upstream behaviour)"),
+        "{}",
+        stderr_of(&out)
+    );
+    let out = resume(&[]);
+    assert_run_ok(&out);
+    assert!(!stderr_of(&out).contains("rules ·"));
+    assert!(state_of(&repo).get("fork_settings").is_none());
+    assert!(read_history(&repo).0.is_empty());
+    assert_eq!(read_history(&repo).1.len(), 2);
+
+    drop(remove_tree_force(&root));
+}

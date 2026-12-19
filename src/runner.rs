@@ -29,6 +29,7 @@ use crate::{
         DEFAULT_BASE_PLATEAU_THRESHOLD, RefereeCheckRecord, StretchHintRequest,
         generate_dynamic_stretch_target,
     },
+    settings::ForkSettings,
     setup::load_plan,
     verifier::{VerifierOutcome, VerifierRequest, run_verifier},
     workspace::{
@@ -183,6 +184,10 @@ pub struct RunState {
     /// verification, paired-gate reads, seed verification). The `init` baseline is not counted.
     #[serde(default)]
     pub evals_used: u64,
+    /// The fork rules this run was started with (absent for upstream behaviour). A resumed run
+    /// reuses them, and refuses different ones unless `--change-rules` is given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_settings: Option<ForkSettings>,
 }
 
 impl RunState {
@@ -195,6 +200,7 @@ impl RunState {
             islands: Vec::new(),
             completed_legs: Vec::new(),
             evals_used: 0,
+            fork_settings: None,
         }
     }
 }
