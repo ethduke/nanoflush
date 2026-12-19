@@ -1,7 +1,7 @@
 use std::{
     collections::BTreeMap,
     fs,
-    io::{self, BufRead as _, IsTerminal as _, Write},
+    io::{self, Write},
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -93,7 +93,7 @@ options:
       --promote-bar PERCENT        [nanoflush] with --paired-reads: promote only if the mean paired gain is > 0 and >= PERCENT (default: 0)
       --no-apply                   do not copy new record submissions back into workspace
       --reinit                     re-initialize .nanoflush/plan.json even if it already exists
-  -y, --yes                        start optimization legs immediately after setup without prompting
+  -y, --yes                        accepted for compatibility; nanoflush never prompts before starting legs
   -V, --version                    print version banner
   -h, --help                       print this help text";
 
@@ -483,7 +483,6 @@ fn cmd_auto(
         let state = RunState::initial(plan.baseline_score, setup_cost);
         write_json_atomic(&state_dir.join("state.json"), &state)?;
         print_plan_summary(&plan, &state_dir, setup_cost, err_out)?;
-        maybe_confirm_interactive(parsed.flag("yes"), err_out)?;
         (plan, state)
     } else {
         let plan = load_plan(&state_dir)?;
@@ -827,24 +826,4 @@ fn print_plan_summary(
         },
     )
     .map_err(|err| Error::io("write plan summary", Path::new("stderr"), err))
-}
-
-fn maybe_confirm_interactive(auto_yes: bool, err_out: &mut dyn Write) -> Result<()> {
-    if auto_yes || !io::stdin().is_terminal() || !io::stderr().is_terminal() {
-        return Ok(());
-    }
-    write!(
-        err_out,
-        "Press Enter to start clean-reset optimization legs (or Ctrl-C to edit plan.json)... "
-    )
-    .map_err(|err| Error::io("write confirmation prompt", Path::new("stderr"), err))?;
-    err_out
-        .flush()
-        .map_err(|err| Error::io("flush confirmation prompt", Path::new("stderr"), err))?;
-    let mut line = String::new();
-    io::stdin()
-        .lock()
-        .read_line(&mut line)
-        .map_err(|err| Error::io("read confirmation newline", Path::new("stdin"), err))?;
-    Ok(())
 }
