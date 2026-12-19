@@ -114,7 +114,7 @@ options:
       --change-rules               [nanoflush] on a resumed run, accept rule flags that differ from the ones it was started with
                                    (without rule flags: drop the recorded rules). Rules are recorded in state.json; a resumed
                                    run with no rule flags reuses them, and one with different flags is refused
-            --noise-reads N              [nanoflush] before the first leg, read the current best N times and record how much the evaluator's score
+      --noise-reads N              [nanoflush] before the first leg, read the current best N times and record how much the evaluator's score
                                    varies (state.json, history.jsonl, run log); with --paired-reads the log also gives the chance that
                                    a no-change candidate clears the gate. Not a rule: it changes no decision
       --rules-cmd CMD              [nanoflush] shell command that must exit 0 on a candidate (run in a fresh checkout, like an evaluation)

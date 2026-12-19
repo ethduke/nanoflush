@@ -2,3 +2,4 @@
 .nanoflush/
 .nanoclimb/
 .DS_Store
+/experiments/out/

@@ -1,0 +1,59 @@
+# Three builds of this repository on one task. Copy, fill in the paths, then:
+#   python3 experiments/run_arms.py build  my-arms.toml
+#   python3 experiments/run_arms.py plan   my-arms.toml
+#   python3 experiments/run_arms.py run    my-arms.toml --max-spend 1200
+#   python3 experiments/run_arms.py plot   my-arms.toml
+# Relative paths are read from this file's folder.
+
+out = "out"                      # binaries, run folders, results.csv, comparison.png
+
+[task]
+workspace = "/path/to/task"      # copied fresh for every run; never edited in place
+keep = ["solution.py"]           # the submission file(s)
+eval = "python3 eval.py"         # must print the score (last line, or SCORE=...)
+direction = "min"                # "min" or "max"
+unit = "cycles"
+goal = "Minimize the cycle count of solution.py"
+kit = "/path/to/kit"             # only needed by arms whose flags use {kit}
+
+[agent]
+nc = "nanocode"
+model = "claude-opus-5-5"
+extra_flags = []                 # given to every arm, e.g. ["--thinking", "high"]
+
+[score]
+final_reads = 3                  # fresh reads of each run's final best; the median is plotted
+
+# One point on the spend axis per tier. Set runs = 0 to leave a tier out for now.
+[[tier]]
+name = "solo"
+workers = 1
+budget_usd = 80
+runs = 5
+
+[[tier]]
+name = "4-agent"
+workers = 4
+budget_usd = 400
+runs = 0
+
+# commit: any revision of this repository. Each arm is built into its own binary.
+[[arm]]
+name = "nanoclimb"
+label = "nanoclimb (base we forked from)"
+commit = "bd6ecb1"
+flags = []
+
+[[arm]]
+name = "before-review"
+label = "nanoflush before the review"
+commit = "fac7552"
+# The evaluator of the task above is deterministic, so the bar is set to 0: with the preset's
+# 1% a step such as 880 -> 873 cycles could never be promoted.
+flags = ["--method", "fork-and-flush,swarm-evolve", "--kit", "{kit}", "--promote-bar", "0"]
+
+[[arm]]
+name = "after-review"
+label = "nanoflush after the review"
+commit = "cc2ddbd"
+flags = ["--method", "fork-and-flush,swarm-evolve", "--kit", "{kit}", "--promote-bar", "0", "--noise-reads", "5"]
