@@ -2,7 +2,7 @@
 
 > **This is a local fork of [paradigmxyz/nanoclimb](https://github.com/paradigmxyz/nanoclimb)** (upstream `v0.4.0`, MIT OR Apache-2.0 — both licence files are kept unchanged). All credit for the runner, the Two-Gate referee, the host-isolated evaluator and the empirical results described below belongs to the upstream authors.
 >
-> **What the fork adds.** `nanoflush` adds the rules of the *Fork-and-Flush* search method as **opt-in flags**, one rule per flag, so each can be switched on alone and compared arm against arm with upstream behaviour on the same plumbing. **With none of the new flags set, `nanoflush` behaves exactly like `nanoclimb` 0.4.0.**
+> **What the fork adds.** `nanoflush` adds the rules of the *Fork-and-Flush* search method as **opt-in flags**, one rule per flag, so each can be switched on alone and compared arm against arm with upstream behaviour on the same plumbing. **With none of the new flags set, `nanoflush` behaves exactly like `nanoclimb` 0.4.0.** The rules still to come, and what in the upstream code they touch, are in [`ROADMAP.md`](ROADMAP.md).
 >
 > | Fork flag | Default | What it switches on |
 > | :--- | :--- | :--- |
