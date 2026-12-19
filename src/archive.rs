@@ -219,19 +219,22 @@ pub(crate) fn mechanism_of(records: &[ArchiveRecord], hash: &str) -> String {
         .unwrap_or_else(|| UNLABELLED.to_owned())
 }
 
+/// Name of the folder inside a merge leg's `kit/` that holds the second parent's files.
+pub(crate) const MERGE_PARENT_DIR_NAME: &str = "merge_parent";
+
 /// A second parent for a merge leg.
-#[expect(dead_code, reason = "used by merge legs, added in the next commit")]
 #[derive(Clone, Debug)]
 pub(crate) struct MergeParent {
     pub(crate) hash: String,
     pub(crate) mechanism: String,
+    /// Mechanism of the leg's own seed, which the second parent must differ from.
+    pub(crate) seed_mechanism: String,
     pub(crate) score: f64,
     pub(crate) dir: PathBuf,
 }
 
 /// Picks the best-scoring archived candidate that is valid, is not the seed itself and was built
 /// on a different mechanism than the seed. `None` when the archive holds no such candidate.
-#[expect(dead_code, reason = "used by merge legs, added in the next commit")]
 pub(crate) fn pick_merge_parent(
     records: &[ArchiveRecord],
     state_dir: &Path,
@@ -262,6 +265,7 @@ pub(crate) fn pick_merge_parent(
             best = Some(MergeParent {
                 hash: rec.hash.clone(),
                 mechanism,
+                seed_mechanism: seed_mechanism.clone(),
                 score,
                 dir,
             });

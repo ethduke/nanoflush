@@ -16,7 +16,7 @@ use crate::{
         AgentTurnRequest, LivePoolBudget, LiveRefereeState, PoolBudgetWatch, StopReason,
         run_agent_turn,
     },
-    archive::{self, ARCHIVE_DIGEST_NAME, ArchiveSink},
+    archive::{self, ARCHIVE_DIGEST_NAME, ArchiveSink, MERGE_PARENT_DIR_NAME, MergeParent},
     cost::NanoUsd,
     error::{Error, Result},
     eval::{
@@ -95,6 +95,12 @@ pub struct LegRecord {
     /// `--evals-per-leg` or `--leg-minutes` is set).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_evals: Option<u32>,
+    /// Merge legs only: archive fingerprint of the second parent staged in `kit/merge_parent/`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_parent: Option<String>,
+    /// Merge legs only: mechanism label of that second parent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_parent_mechanism: Option<String>,
 }
 
 /// `--evals-per-leg N` / `--leg-minutes M`: a leg runs to a fixed budget instead of being ended
@@ -220,6 +226,9 @@ pub(crate) struct RunOptions<'a> {
 pub(crate) struct SwarmRules {
     /// `--archive`: record every evaluated candidate and give each leg a digest of the record.
     pub(crate) archive: bool,
+    /// `--merge-every M`: every `M`-th leg also receives a second parent from the archive, built
+    /// on a different mechanism than its seed, and is asked to recombine the two.
+    pub(crate) merge_every: Option<u32>,
 }
 
 struct SharedPool {
@@ -268,6 +277,7 @@ struct StagedLeg<'a> {
     eval_server: Option<WorkerEvalServer>,
     kit_files: Option<Vec<String>>,
     eval_control: Arc<LegEvalControl>,
+    merge_parent: Option<MergeParent>,
 }
 
 pub(crate) fn load_or_init_state(
@@ -1081,6 +1091,7 @@ struct ExecutedLeg {
     verified_best: Option<(f64, PathBuf, u64)>,
     kit_files: Option<u32>,
     worker_evals: Option<u32>,
+    merge_parent: Option<MergeParent>,
 }
 
 fn execute_assigned_leg(
@@ -1141,6 +1152,7 @@ fn execute_assigned_leg(
                 verified_best: None,
                 kit_files: None,
                 worker_evals: None,
+                merge_parent: None,
             });
         }
     }
@@ -1157,9 +1169,23 @@ fn execute_assigned_leg(
             verified_best: None,
             kit_files: None,
             worker_evals: None,
+            merge_parent: None,
         });
     }
     let island_id = u32::try_from(assignment.island_idx + 1).unwrap_or(u32::MAX);
+    let merge_parent = opts
+        .swarm
+        .merge_every
+        .filter(|every| assignment.leg_number.is_multiple_of(*every))
+        .and(seed_hash)
+        .and_then(|hash| {
+            archive::pick_merge_parent(
+                &archive::read_archive(opts.state_dir),
+                opts.state_dir,
+                plan.direction,
+                &archive::format_hash(hash),
+            )
+        });
     let pool_logger = PoolEvalLogger {
         path: opts.state_dir.join("eval_events.jsonl"),
         write_lock: Arc::clone(log_lock),
@@ -1171,7 +1197,7 @@ fn execute_assigned_leg(
             state_dir: opts.state_dir.to_path_buf(),
             leg: assignment.leg_number,
             island: island_id,
-            merge_parent: None,
+            merge_parent: merge_parent.as_ref().map(|parent| parent.hash.clone()),
         }),
     };
     let mut staged = stage_clean_leg(
@@ -1179,7 +1205,7 @@ fn execute_assigned_leg(
         plan,
         assignment,
         chosen_model,
-        (hint_tier, target_hint),
+        (hint_tier, target_hint, merge_parent),
         worker_cap,
         pool_logger,
     )?;
@@ -1235,6 +1261,7 @@ fn execute_assigned_leg(
             .map(|files| u32::try_from(files.len()).unwrap_or(u32::MAX)),
         worker_evals: (opts.leg_budget.is_some() || opts.eval_meter.cap().is_some())
             .then(|| u32::try_from(staged.eval_control.worker_evals()).unwrap_or(u32::MAX)),
+        merge_parent: staged.merge_parent,
     })
 }
 
@@ -1283,6 +1310,17 @@ fn log_leg_start(
         format_score(assignment.starting_score),
         staged.leg_cap.display_cents(),
     ));
+    if let Some(parent) = staged.merge_parent.as_ref() {
+        drop(writeln!(
+            stderr,
+            "nanoflush: leg {:02} is a merge leg · second parent {} ({}{unit}, mechanism \"{}\") vs seed mechanism \"{}\"",
+            assignment.leg_number,
+            parent.hash,
+            format_score(parent.score),
+            parent.mechanism,
+            parent.seed_mechanism,
+        ));
+    }
 }
 
 struct NotifyOnDrop<'a>(&'a Condvar);
@@ -1518,6 +1556,11 @@ fn complete_assigned_leg(
         referee_checks: executed.referee_checks,
         kit_files: executed.kit_files,
         worker_evals: executed.worker_evals,
+        merge_parent: executed
+            .merge_parent
+            .as_ref()
+            .map(|parent| parent.hash.clone()),
+        merge_parent_mechanism: executed.merge_parent.map(|parent| parent.mechanism),
         gate_rejected: gate_verdicts.iter().any(|verdict| !verdict.passed)
             && !improved_island
             && !improved_global,
@@ -1539,7 +1582,7 @@ fn complete_assigned_leg(
                 state_dir: opts.state_dir.to_path_buf(),
                 leg: record.leg,
                 island: record.island,
-                merge_parent: None,
+                merge_parent: record.merge_parent.clone(),
             },
             log_lock,
             hash,
@@ -1787,11 +1830,11 @@ fn stage_clean_leg<'a>(
     plan: &Plan,
     assignment: &LegAssignment,
     model: Option<&'a str>,
-    hint: (Option<HintTier>, Option<f64>),
+    setup: (Option<HintTier>, Option<f64>, Option<MergeParent>),
     leg_cap: NanoUsd,
     pool_logger: PoolEvalLogger,
 ) -> Result<StagedLeg<'a>> {
-    let (hint_tier, target) = hint;
+    let (hint_tier, target, merge_parent) = setup;
     let state_dir = opts.state_dir;
     let base_dir = state_dir.join("base");
     let leg_root = state_dir
@@ -1821,6 +1864,13 @@ fn stage_clean_leg<'a>(
         kit_extras.push(KitExtra::File {
             name: ARCHIVE_DIGEST_NAME,
             content,
+        });
+    }
+    if let Some(parent) = merge_parent.as_ref() {
+        kit_extras.push(KitExtra::KeepFiles {
+            name: MERGE_PARENT_DIR_NAME,
+            source: &parent.dir,
+            keep: &plan.keep,
         });
     }
     let kit_files = (opts.kit_dir.is_some() || !kit_extras.is_empty())
@@ -1874,6 +1924,7 @@ fn stage_clean_leg<'a>(
         eval_server,
         kit_files,
         eval_control,
+        merge_parent,
     })
 }
 
@@ -1927,6 +1978,7 @@ fn execute_single_leg_turn(
         ctx.kit_files.as_deref(),
         opts.leg_budget,
         opts.swarm.archive,
+        ctx.merge_parent.as_ref(),
     );
     let fixed_budget = opts.leg_budget.is_some();
     let timeout_label = if opts
@@ -2265,6 +2317,24 @@ fn build_kit_prompt_block(kit_files: &[String]) -> String {
     )
 }
 
+/// Extra prompt paragraph of a merge leg (`--merge-every`).
+fn build_merge_prompt_block(plan: &Plan, parent: &MergeParent) -> String {
+    format!(
+        "\n\nMerge session: `{KIT_DIR_NAME}/{MERGE_PARENT_DIR_NAME}/` holds a second valid \
+         candidate (score {}{}, mechanism \"{}\") built on a different idea than your starting \
+         submission (mechanism \"{}\"). Work out what each of the two does well, then build one \
+         submission that combines both and evaluate it with \
+         `nanoclimb-eval --mechanism \"merge: {} + {}\"`. If the two ideas cannot be combined, say \
+         why in your final message and improve the better one instead.",
+        format_score(parent.score),
+        unit_pad(&plan.unit),
+        parent.mechanism,
+        parent.seed_mechanism,
+        parent.seed_mechanism,
+        parent.mechanism,
+    )
+}
+
 /// Extra prompt paragraph appended only when `--evals-per-leg` / `--leg-minutes` is set.
 fn build_budget_prompt_block(budget: LegBudget) -> String {
     let limit = match (budget.evals, budget.minutes) {
@@ -2290,6 +2360,7 @@ fn build_worker_prompt(
     kit_files: Option<&[String]>,
     leg_budget: Option<LegBudget>,
     archive: bool,
+    merge_parent: Option<&MergeParent>,
 ) -> String {
     let files = plan.keep.join(", ");
     let unit = unit_pad(&plan.unit);
@@ -2326,6 +2397,9 @@ fn build_worker_prompt(
     } else {
         String::new()
     };
+    let merge_block = merge_parent
+        .map(|parent| build_merge_prompt_block(plan, parent))
+        .unwrap_or_default();
     format!(
         "Task: {}\n\n\
          Submission file(s): `{files}` (current verified score: {start_str}{unit}).\n\n\
@@ -2340,7 +2414,7 @@ fn build_worker_prompt(
            rely on temporary helper files.\n\
          - Feel free to build fast diagnostics, explore structural tradeoffs, or completely \
            rethink the architecture and data layout from scratch—do not wrap up early after a \
-           modest improvement.{kit_block}{budget_block}{archive_block}",
+           modest improvement.{kit_block}{budget_block}{archive_block}{merge_block}",
         plan.goal,
     )
 }

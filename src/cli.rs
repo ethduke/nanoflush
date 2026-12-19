@@ -98,6 +98,8 @@ options:
       --archive                    [nanoflush] record every candidate a worker evaluates (failures included) in archive.jsonl with a copy of
                                    its files, ask workers to label each with `nanoclimb-eval --mechanism NAME`, and give every leg a digest
                                    of the archive as kit/ARCHIVE.md
+      --merge-every M              [nanoflush] with --archive: every M-th leg is a merge leg. It also gets the best archived candidate built on a
+                                   different mechanism than its seed, read-only in kit/merge_parent/, and is asked to recombine the two
       --no-hint                    [nanoflush] never give a leg a numeric stretch target (skips the stretch-hint model call)
       --paired-reads K             [nanoflush] promotion gate: before a candidate replaces the global or island best, evaluate
                                    parent and candidate back to back K times in fresh trees (default: off = single-eval greedy)
@@ -398,6 +400,7 @@ const fn common_allowed_flags() -> &'static [&'static str] {
         "evals-per-leg",
         "leg-minutes",
         "eval-budget",
+        "merge-every",
     ]
 }
 
@@ -664,6 +667,15 @@ fn execute_legs(
         return Err(Error::Usage("--eval-budget must be at least 1".to_owned()));
     }
     let eval_meter = std::sync::Arc::new(EvalMeter::new(eval_budget, state.evals_used));
+    let merge_every = parsed.parse_u32("merge-every")?;
+    if merge_every == Some(0) {
+        return Err(Error::Usage("--merge-every must be at least 1".to_owned()));
+    }
+    if merge_every.is_some() && !parsed.flag("archive") {
+        return Err(Error::Usage(
+            "--merge-every requires --archive (merge parents come from the archive)".to_owned(),
+        ));
+    }
     let paired_gate = parse_paired_gate(parsed)?;
     if parsed.flag("no-hint") && parsed.flag("hint-first-leg") {
         return Err(Error::Usage(
@@ -705,6 +717,7 @@ fn execute_legs(
             eval_meter,
             swarm: SwarmRules {
                 archive: parsed.flag("archive"),
+                merge_every,
             },
         },
         plan,

@@ -368,7 +368,6 @@ pub(crate) enum KitExtra<'a> {
     /// A generated text file.
     File { name: &'a str, content: &'a str },
     /// A folder holding the submission files (`keep`) taken from `source`.
-    #[expect(dead_code, reason = "used by merge legs, added in the next commit")]
     KeepFiles {
         name: &'a str,
         source: &'a Path,

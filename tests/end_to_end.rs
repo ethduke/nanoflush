@@ -3478,3 +3478,129 @@ fn archive_flag_records_every_candidate_by_mechanism_and_feeds_a_digest_to_each_
 
     drop(remove_tree_force(&root));
 }
+
+const MERGE_SCRIPT: &str = r#"[
+  [{"cycles": 900, "mech": "unrolling"}, {"cycles": 940, "mech": "lookup table"}],
+  [{"merge_minus": 100, "mech": "merge: unrolling + lookup table"}],
+  [],
+  []
+]"#;
+
+#[test]
+fn merge_every_gives_a_leg_a_second_parent_from_a_different_mechanism() {
+    let root = make_temp_dir("merge");
+
+    let (repo, dump, out) = run_swarm_arm(
+        &root.join("merge"),
+        MERGE_SCRIPT,
+        "keep",
+        &["--legs", "4", "--archive", "--merge-every", "2"],
+    );
+    assert_run_ok(&out);
+    let (_, legs) = read_history(&repo);
+    assert_eq!(legs.len(), 4);
+    let archive = read_json_lines(&repo.join(".nanoflush/archive.jsonl"));
+    let hash_of = |cycles: f64| {
+        archive
+            .iter()
+            .find(|rec| rec["event"] == "candidate" && rec["score"].as_f64() == Some(cycles))
+            .unwrap()["hash"]
+            .clone()
+    };
+
+    // Leg 1 and leg 3 are ordinary legs.
+    for idx in [0, 2] {
+        assert!(legs[idx].get("merge_parent").is_none());
+        let kit = read_json_file(&dump.join(format!("kit-{idx}.json")));
+        assert!(kit.get("merge_parent/solver.py").is_none());
+        assert!(
+            !fs::read_to_string(dump.join(format!("prompt-{idx}.txt")))
+                .unwrap()
+                .contains("Merge session")
+        );
+    }
+
+    // Leg 2: the seed is the incumbent (900, "unrolling"); the second parent is the best archived
+    // candidate built on another mechanism (940, "lookup table"), staged read-only in the kit.
+    assert_eq!(legs[1]["merge_parent"], hash_of(940.0));
+    assert_eq!(
+        legs[1]["merge_parent_mechanism"].as_str(),
+        Some("lookup table")
+    );
+    assert_eq!(legs[1]["kit_files"].as_u64(), Some(2));
+    assert_eq!(
+        read_json_file(&dump.join("seed-1.json"))["seed_cycles"].as_u64(),
+        Some(900)
+    );
+    let kit = read_json_file(&dump.join("kit-1.json"));
+    assert!(
+        kit["merge_parent/solver.py"]
+            .as_str()
+            .unwrap()
+            .contains("return 940")
+    );
+    let prompt = fs::read_to_string(dump.join("prompt-1.txt")).unwrap();
+    assert!(
+        prompt.contains(
+            "Merge session: `kit/merge_parent/` holds a second valid candidate (score 940 cycles, \
+             mechanism \"lookup table\") built on a different idea than your starting submission \
+             (mechanism \"unrolling\")"
+        ),
+        "{prompt}"
+    );
+    assert!(prompt.contains("nanoclimb-eval --mechanism \"merge: unrolling + lookup table\""));
+    // The merged candidate is promoted through the normal path and carries its second parent.
+    assert_eq!(legs[1]["leg_best_score"].as_f64(), Some(800.0));
+    assert_eq!(legs[1]["improved_incumbent"].as_bool(), Some(true));
+    let merged = archive
+        .iter()
+        .find(|rec| rec["event"] == "candidate" && rec["leg"] == 2)
+        .unwrap();
+    assert_eq!(merged["merge_parent"], hash_of(940.0));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("leg 02 is a merge leg"));
+
+    // Leg 4: the seed is now the merged candidate, so both originals qualify; the better wins.
+    assert_eq!(legs[3]["merge_parent"], hash_of(900.0));
+    assert_eq!(
+        legs[3]["merge_parent_mechanism"].as_str(),
+        Some("unrolling")
+    );
+    assert_eq!(
+        read_status_json(&repo)["incumbent_score"].as_f64(),
+        Some(800.0)
+    );
+
+    // A merge leg with nothing to merge with (empty archive) runs as an ordinary leg.
+    let (repo, dump, out) = run_swarm_arm(
+        &root.join("nothing-to-merge"),
+        MERGE_SCRIPT,
+        "keep",
+        &["--legs", "1", "--archive", "--merge-every", "1"],
+    );
+    assert_run_ok(&out);
+    let (_, legs) = read_history(&repo);
+    assert!(legs[0].get("merge_parent").is_none());
+    assert!(
+        !fs::read_to_string(dump.join("prompt-0.txt"))
+            .unwrap()
+            .contains("Merge session")
+    );
+
+    for (bad, needle) in [
+        (
+            &["--merge-every", "2"][..],
+            "--merge-every requires --archive",
+        ),
+        (
+            &["--archive", "--merge-every", "0"][..],
+            "--merge-every must be at least 1",
+        ),
+    ] {
+        let (_, _, out) = run_swarm_arm(&root.join("bad"), MERGE_SCRIPT, "keep", bad);
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains(needle));
+        drop(remove_tree_force(&root.join("bad")));
+    }
+
+    drop(remove_tree_force(&root));
+}
