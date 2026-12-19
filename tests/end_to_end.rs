@@ -2486,6 +2486,15 @@ fn run_fixed_step_arm(
     new_cycles: u32,
     extra: &[&str],
 ) -> (PathBuf, std::process::Output) {
+    run_fixed_step_arm_legs(root, new_cycles, "1", extra)
+}
+
+fn run_fixed_step_arm_legs(
+    root: &Path,
+    new_cycles: u32,
+    legs: &str,
+    extra: &[&str],
+) -> (PathBuf, std::process::Output) {
     fs::create_dir_all(root).expect("create arm root");
     let repo = stage_sample_repo(root);
     let mock_nc = root.join("mock_gate_nc.py");
@@ -2503,7 +2512,7 @@ fn run_fixed_step_arm(
         "--unit",
         "cycles",
         "--legs",
-        "1",
+        legs,
         "--no-referee",
         "--yes",
     ];
@@ -2887,6 +2896,39 @@ fn noisy_evaluator_fools_single_eval_greedy_but_not_the_paired_gate() {
             .unwrap()
             .contains("('MUL', 0, 0, 51)")
     );
+
+    drop(remove_tree_force(&root));
+}
+
+#[test]
+fn no_hint_flag_keeps_every_leg_unhinted() {
+    let root = make_temp_dir("no-hint");
+
+    // Upstream default: leg 1 is unhinted, leg 2 gets a numeric stretch target from a model call.
+    let (repo, out) = run_fixed_step_arm_legs(&root.join("default"), 400, "2", &[]);
+    assert_run_ok(&out);
+    let (_, legs) = read_history(&repo);
+    assert_eq!(legs.len(), 2);
+    assert!(legs[0]["target_hint"].is_null());
+    assert_eq!(legs[1]["target_hint"].as_f64(), Some(320.0));
+    assert_eq!(legs[1]["hint_tier"].as_str(), Some("medium"));
+    let default_spend = read_status_json(&repo)["total_spent_usd"].clone();
+
+    // --no-hint: no leg gets a target, and the hint call (1 cent in the mock) is never made.
+    let (repo, out) = run_fixed_step_arm_legs(&root.join("no-hint"), 400, "2", &["--no-hint"]);
+    assert_run_ok(&out);
+    let (_, legs) = read_history(&repo);
+    assert_eq!(legs.len(), 2);
+    for leg in &legs {
+        assert!(leg["target_hint"].is_null() && leg["hint_tier"].is_null());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(stderr.matches("· unhinted").count(), 2, "{stderr}");
+    assert_ne!(read_status_json(&repo)["total_spent_usd"], default_spend);
+
+    let (_, out) = run_fixed_step_arm(&root.join("bad"), 400, &["--no-hint", "--hint-first-leg"]);
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--no-hint and --hint-first-leg"));
 
     drop(remove_tree_force(&root));
 }

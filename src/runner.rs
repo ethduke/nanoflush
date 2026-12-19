@@ -186,6 +186,8 @@ pub(crate) struct RunOptions<'a> {
     pub(crate) kit_dir: Option<&'a Path>,
     /// `--paired-reads` / `--promote-bar`: `None` keeps upstream single-eval greedy promotion.
     pub(crate) paired_gate: Option<PairedGate>,
+    /// `--no-hint`: never give a leg a numeric stretch target (no stretch-hint model call).
+    pub(crate) no_hint: bool,
 }
 
 struct SharedPool {
@@ -993,33 +995,37 @@ fn execute_assigned_leg(
     let scratch_parent = opts.state_dir.join("scratch");
     let seed_hash = hash_keep_files(&assignment.seed_dir, &plan.keep).ok();
 
-    let (hint_tier, target_hint, hint_cost) =
-        match plan.select_target(assignment.target_leg_index, assignment.starting_score) {
-            TargetChoice::Unhinted => (None, None, NanoUsd::ZERO),
-            TargetChoice::Milestone(rung) => (None, Some(rung), NanoUsd::ZERO),
-            TargetChoice::DynamicStretch => {
-                let parallel_portfolio = opts.swarm_mode == SwarmMode::Greedy && opts.workers > 1;
-                let tier = select_hint_tier(
-                    assignment.island_idx,
-                    assignment.slot_wave_1based,
-                    assignment.consecutive_stalls,
-                    parallel_portfolio,
-                );
-                let (tgt, cost) = generate_dynamic_stretch_target(&StretchHintRequest {
-                    nc_bin: opts.nc_bin,
-                    scratch_parent: &scratch_parent,
-                    plan,
-                    session_scores: &assignment.score_history_for_hint,
-                    current_best: assignment.starting_score,
-                    tier,
-                    model: chosen_model,
-                    thinking: opts.referee_thinking,
-                    extra_nc_args: opts.extra_nc_args,
-                    tag_id: u64::from(assignment.leg_number),
-                });
-                (Some(tier), Some(tgt), cost)
-            }
-        };
+    let target_choice = if opts.no_hint {
+        TargetChoice::Unhinted
+    } else {
+        plan.select_target(assignment.target_leg_index, assignment.starting_score)
+    };
+    let (hint_tier, target_hint, hint_cost) = match target_choice {
+        TargetChoice::Unhinted => (None, None, NanoUsd::ZERO),
+        TargetChoice::Milestone(rung) => (None, Some(rung), NanoUsd::ZERO),
+        TargetChoice::DynamicStretch => {
+            let parallel_portfolio = opts.swarm_mode == SwarmMode::Greedy && opts.workers > 1;
+            let tier = select_hint_tier(
+                assignment.island_idx,
+                assignment.slot_wave_1based,
+                assignment.consecutive_stalls,
+                parallel_portfolio,
+            );
+            let (tgt, cost) = generate_dynamic_stretch_target(&StretchHintRequest {
+                nc_bin: opts.nc_bin,
+                scratch_parent: &scratch_parent,
+                plan,
+                session_scores: &assignment.score_history_for_hint,
+                current_best: assignment.starting_score,
+                tier,
+                model: chosen_model,
+                thinking: opts.referee_thinking,
+                extra_nc_args: opts.extra_nc_args,
+                tag_id: u64::from(assignment.leg_number),
+            });
+            (Some(tier), Some(tgt), cost)
+        }
+    };
 
     if let Some(lb) = live_budget {
         lb.set_slot_inflight(assignment.island_idx, hint_cost.nano());

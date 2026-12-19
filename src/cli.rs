@@ -28,7 +28,8 @@ const DEFAULT_SOLO_LEGS: u32 = 5;
 const DEFAULT_EVAL_TIMEOUT_SECS: u64 = 300;
 const DEFAULT_LEG_TIMEOUT_SECS: u64 = 7_200;
 
-const BOOLEAN_FLAGS: [&str; 14] = [
+const BOOLEAN_FLAGS: [&str; 15] = [
+    "no-hint",
     "help",
     "version",
     "yes",
@@ -88,6 +89,7 @@ options:
       --eval-timeout SECS          per-evaluation timeout in seconds (default: 300)
       --leg-timeout SECS           per-leg wall-clock safety limit in seconds (default: 7200)
       --kit DIR                    [nanoflush] copy DIR read-only into every fresh leg workspace as kit/ and mention it in the worker prompt
+      --no-hint                    [nanoflush] never give a leg a numeric stretch target (skips the stretch-hint model call)
       --paired-reads K             [nanoflush] promotion gate: before a candidate replaces the global or island best, evaluate
                                    parent and candidate back to back K times in fresh trees (default: off = single-eval greedy)
       --promote-bar PERCENT        [nanoflush] with --paired-reads: promote only if the mean paired gain is > 0 and >= PERCENT (default: 0)
@@ -388,6 +390,7 @@ const fn init_and_auto_allowed_bools() -> &'static [&'static str] {
         "min",
         "max",
         "no-referee",
+        "no-hint",
         "hint-first-leg",
         "direct-tools",
         "code-mode",
@@ -401,6 +404,7 @@ const fn run_allowed_bools() -> &'static [&'static str] {
         "yes",
         "no-apply",
         "no-referee",
+        "no-hint",
         "hint-first-leg",
         "direct-tools",
         "code-mode",
@@ -626,6 +630,11 @@ fn execute_legs(
         return Err(Error::Usage("--leg-timeout must be >= 1".to_owned()));
     }
     let paired_gate = parse_paired_gate(parsed)?;
+    if parsed.flag("no-hint") && parsed.flag("hint-first-leg") {
+        return Err(Error::Usage(
+            "cannot set both --no-hint and --hint-first-leg".to_owned(),
+        ));
+    }
     let kit_dir = parsed
         .one("kit")?
         .map(|raw| {
@@ -656,6 +665,7 @@ fn execute_legs(
             apply_to_workspace: !parsed.flag("no-apply"),
             kit_dir: kit_dir.as_deref(),
             paired_gate,
+            no_hint: parsed.flag("no-hint"),
         },
         plan,
         state,
