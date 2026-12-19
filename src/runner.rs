@@ -188,6 +188,9 @@ pub struct RunState {
     /// reuses them, and refuses different ones unless `--change-rules` is given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork_settings: Option<ForkSettings>,
+    /// `--noise-reads`: the latest measurement of the evaluator's read-to-read noise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub noise: Option<NoiseEstimate>,
     /// Paired-gate refusals as `[candidate, incumbent]` fingerprints. A candidate that was
     /// refused against an incumbent is not read against that same incumbent again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -205,6 +208,7 @@ impl RunState {
             completed_legs: Vec::new(),
             evals_used: 0,
             fork_settings: None,
+            noise: None,
             refused_pairs: Vec::new(),
         }
     }
@@ -262,6 +266,9 @@ pub(crate) struct RunOptions<'a> {
     pub(crate) swarm: SwarmRules,
     /// `--rules-cmd CMD`: shell command that must exit `0` on a candidate before it is promoted.
     pub(crate) rules_cmd: Option<&'a str>,
+    /// `--noise-reads N`: read the current best `N` times before the first leg of this
+    /// invocation and record how much the evaluator's score varies.
+    pub(crate) noise_reads: Option<u32>,
 }
 
 /// One `--rules-cmd` check, appended to `history.jsonl`.
@@ -368,6 +375,7 @@ pub(crate) fn run_research_loop(
     let worker_count = usize::try_from(opts.workers).unwrap_or(1);
     ensure_islands_initialized(opts, plan, state, worker_count, err_out)?;
     check_rules_cmd_on_current_best(opts, plan)?;
+    calibrate_noise(opts, plan, state, err_out)?;
 
     let global_best_hash = hash_keep_files(&opts.state_dir.join("best"), &plan.keep).unwrap_or(0);
     let already_done = u32::try_from(state.completed_legs.len()).unwrap_or(0);
@@ -495,6 +503,119 @@ fn validate_kit_option(opts: &RunOptions<'_>, plan: &Plan) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// How much the evaluator's score varies between reads of one unchanged submission.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct NoiseEstimate {
+    pub reads: u32,
+    pub mean: f64,
+    /// Sample standard deviation of the reads, in percent of their mean.
+    pub sd_pct: f64,
+    pub min: f64,
+    pub max: f64,
+    pub unix_ms: u64,
+}
+
+impl NoiseEstimate {
+    /// Chance that a candidate which changes nothing clears the paired gate once it is read:
+    /// the mean of `reads` paired gains has standard deviation `sd_pct * sqrt(2 / reads)`.
+    pub(crate) fn null_pass_rate(&self, gate: PairedGate) -> f64 {
+        let sd_of_mean = self.sd_pct * (2.0 / f64::from(gate.reads)).sqrt();
+        if sd_of_mean <= 0.0 {
+            return 0.0;
+        }
+        1.0 - normal_cdf(gate.bar_pct.max(0.0) / sd_of_mean)
+    }
+}
+
+/// Standard normal cumulative distribution (Abramowitz & Stegun 26.2.17, error below 1e-7).
+fn normal_cdf(z: f64) -> f64 {
+    let t = 1.0 / (1.0 + 0.231_641_9 * z.abs());
+    let poly = t
+        * (0.319_381_530
+            + t * (-0.356_563_782
+                + t * (1.781_477_937 + t * (-1.821_255_978 + t * 1.330_274_429))));
+    let upper = (-z * z / 2.0).exp() / (2.0 * std::f64::consts::PI).sqrt() * poly;
+    if z >= 0.0 { 1.0 - upper } else { upper }
+}
+
+/// `--noise-reads N`: reads the current best `N` times, each in a fresh tree, and records the
+/// spread. Nothing in the loop depends on the result; it tells the operator what the gate's
+/// numbers mean on this evaluator. Like the `init` baseline, these reads are not counted against
+/// `--eval-budget`.
+fn calibrate_noise(
+    opts: &RunOptions<'_>,
+    plan: &Plan,
+    state: &mut RunState,
+    err_out: &mut dyn Write,
+) -> Result<()> {
+    if let Some(reads) = opts.noise_reads {
+        let scratch = opts.state_dir.join("scratch").join("noise-reads");
+        let mut scores = Vec::new();
+        for _ in 0..reads {
+            let read = evaluate_clean(
+                &opts.state_dir.join("base"),
+                &opts.state_dir.join("best"),
+                &plan.keep,
+                &plan.eval_command,
+                &scratch,
+                plan.eval_timeout_secs,
+            );
+            drop(remove_tree_force(&scratch));
+            scores.push(read?.score);
+        }
+        let count = f64::from(reads);
+        let mean = scores.iter().sum::<f64>() / count;
+        let variance = scores.iter().map(|s| (s - mean).powi(2)).sum::<f64>() / (count - 1.0);
+        let estimate = NoiseEstimate {
+            reads,
+            mean,
+            sd_pct: if mean.abs() > f64::EPSILON {
+                variance.sqrt() / mean.abs() * 100.0
+            } else {
+                0.0
+            },
+            min: scores.iter().copied().fold(f64::INFINITY, f64::min),
+            max: scores.iter().copied().fold(f64::NEG_INFINITY, f64::max),
+            unix_ms: current_unix_ms(),
+        };
+        append_history_line(
+            opts.state_dir,
+            &serde_json::json!({
+                "event": "noise_calibration",
+                "unix_ms": estimate.unix_ms,
+                "after_leg": state.completed_legs.iter().map(|rec| rec.leg).max().unwrap_or(0),
+                "recorded_score": state.incumbent_score,
+                "scores": scores,
+                "mean": estimate.mean,
+                "sd_pct": estimate.sd_pct,
+            }),
+        )?;
+        state.noise = Some(estimate);
+        write_json_atomic(&opts.state_dir.join("state.json"), state)?;
+    }
+    let Some(noise) = &state.noise else {
+        return Ok(());
+    };
+    let gate_note = opts.paired_gate.map_or_else(String::new, |gate| {
+        format!(
+            " · a candidate that changes nothing would clear {} paired reads at bar {}% about {:.1}% of the time",
+            gate.reads,
+            gate.bar_pct,
+            noise.null_pass_rate(gate) * 100.0
+        )
+    });
+    writeln!(
+        err_out,
+        "nanoflush: noise · {} reads of the current best: mean {}, sd {:.3}% (min {}, max {}){gate_note}",
+        noise.reads,
+        format_score(noise.mean),
+        noise.sd_pct,
+        format_score(noise.min),
+        format_score(noise.max),
+    )
+    .map_err(|err| Error::io("write noise summary", Path::new("stderr"), err))
 }
 
 /// A `--rules-cmd` that fails on the current best would refuse every candidate, and a mistyped
@@ -1038,6 +1159,7 @@ fn verify_and_promote_inflight_candidates(
         // best over K back-to-back reads, and that global best must still be the incumbent when
         // the reads finish.
         let mut gated_parent_hash = None;
+        let mut gated_mean = None;
         if let Some(gate) = opts.paired_gate {
             let cand_hash = hash_keep_files(&cand.stage_dir, &plan.keep).unwrap_or(0);
             let parent_stage = opts.state_dir.join("scratch").join(format!(
@@ -1113,9 +1235,12 @@ fn verify_and_promote_inflight_candidates(
                 continue;
             }
             gated_parent_hash = snapshot.map(|(hash, _)| hash);
+            gated_mean = decision.candidate_mean;
         }
 
-        let mut promoted_score = None;
+        // With the gate, the score recorded for the new incumbent is the mean of its paired reads.
+        let recorded = gated_mean.unwrap_or(verified.score);
+        let mut promoted = None;
         {
             let mut guard = lock
                 .lock()
@@ -1130,12 +1255,12 @@ fn verify_and_promote_inflight_candidates(
                     drop(remove_tree_force(&cand.stage_dir));
                     return Err(err);
                 }
-                guard.state.incumbent_score = verified.score;
+                guard.state.incumbent_score = recorded;
                 guard.state.incumbent_leg = Some(cand.inflight_leg);
                 guard.global_best_hash = winner_hash;
                 guard.state.pool_consecutive_stalls = 0;
                 if let Some(owner_isl) = guard.state.islands.get_mut(cand.owner_slot) {
-                    owner_isl.best_score = verified.score;
+                    owner_isl.best_score = recorded;
                     owner_isl.best_hash = winner_hash;
                 }
                 guard.state.evals_used = opts.eval_meter.used();
@@ -1145,10 +1270,10 @@ fn verify_and_promote_inflight_candidates(
                     drop(remove_tree_force(&cand.stage_dir));
                     return Err(err);
                 }
-                promoted_score = Some(verified.score);
+                promoted = Some(recorded);
             }
         }
-        if promoted_score.is_some() {
+        if promoted.is_some() {
             archive_inflight_verdict(
                 opts,
                 plan,
@@ -1160,7 +1285,7 @@ fn verify_and_promote_inflight_candidates(
         }
         drop(remove_tree_force(&cand.stage_dir));
 
-        if let Some(new_best) = promoted_score {
+        if let Some(new_best) = promoted {
             let _lguard = log_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1600,6 +1725,7 @@ fn complete_assigned_leg(
                 gate_verdicts.push(GateVerdict {
                     parent_hash: parent.hash,
                     passed: false,
+                    candidate_mean: None,
                 });
                 let _lguard = log_lock
                     .lock()
@@ -1646,6 +1772,7 @@ fn complete_assigned_leg(
             gate_verdicts.push(GateVerdict {
                 parent_hash: parent.hash,
                 passed: decision.passed,
+                candidate_mean: decision.candidate_mean,
             });
             guard = lock
                 .lock()
@@ -1710,7 +1837,9 @@ fn complete_assigned_leg(
     if let Some((score, ref winner_dir, winner_hash)) = executed.verified_best {
         let beat_starting_seed = plan.direction.is_better(score, assignment.starting_score);
         let island_prev = guard.state.islands[slot_idx].best_score;
-        let already_credited_island = (score - island_prev).abs() <= 1e-9
+        // Under the gate the recorded score is the paired mean, so the fingerprint alone identifies
+        // a candidate this island was already credited with.
+        let already_credited_island = ((score - island_prev).abs() <= 1e-9 || gate_on)
             && winner_hash == guard.state.islands[slot_idx].best_hash
             && beat_starting_seed;
         let island_eligible = match opts.swarm_mode {
@@ -1736,7 +1865,13 @@ fn complete_assigned_leg(
         {
             let isl_best_dir = island_dir(opts.state_dir, island_id).join("best");
             overlay_keep_files(winner_dir, &isl_best_dir, &plan.keep)?;
-            guard.state.islands[slot_idx].best_score = score;
+            if !already_credited_island {
+                guard.state.islands[slot_idx].best_score = promoted_score(
+                    &gate_verdicts,
+                    guard.state.islands[slot_idx].best_hash,
+                    score,
+                );
+            }
             guard.state.islands[slot_idx].best_hash = winner_hash;
             improved_island = true;
         }
@@ -1747,13 +1882,14 @@ fn complete_assigned_leg(
                 || (gate_on && winner_hash == guard.global_best_hash));
         if beats_global && global_gate_ok {
             promote_new_incumbent(opts, plan, winner_dir)?;
-            guard.state.incumbent_score = score;
+            let recorded = promoted_score(&gate_verdicts, guard.global_best_hash, score);
+            guard.state.incumbent_score = recorded;
             guard.state.incumbent_leg = Some(assignment.leg_number);
             guard.global_best_hash = winner_hash;
             newly_improved_global = true;
             improved_global = true;
             if opts.swarm_mode == SwarmMode::Greedy {
-                guard.state.islands[slot_idx].best_score = score;
+                guard.state.islands[slot_idx].best_score = recorded;
                 guard.state.islands[slot_idx].best_hash = winner_hash;
                 improved_island = true;
             }
@@ -1865,6 +2001,18 @@ const MAX_GATE_ROUNDS_PER_LEG: usize = 6;
 struct GateVerdict {
     parent_hash: u64,
     passed: bool,
+    /// Mean of the candidate's own paired reads; recorded as its score when it is promoted.
+    candidate_mean: Option<f64>,
+}
+
+/// The score to record for a candidate promoted over `parent_hash`: the mean of its paired reads
+/// when the gate read it, else the single verified read (upstream's meaning).
+fn promoted_score(verdicts: &[GateVerdict], parent_hash: u64, single_read: f64) -> f64 {
+    verdicts
+        .iter()
+        .find(|verdict| verdict.parent_hash == parent_hash && verdict.passed)
+        .and_then(|verdict| verdict.candidate_mean)
+        .unwrap_or(single_read)
 }
 
 /// What one run of the paired gate (and verifier) decided.
@@ -1873,6 +2021,7 @@ struct GateDecision {
     passed: bool,
     verifier_cost: NanoUsd,
     conclusive: bool,
+    candidate_mean: Option<f64>,
 }
 
 impl GateDecision {
@@ -1881,6 +2030,7 @@ impl GateDecision {
         passed: false,
         verifier_cost: NanoUsd::ZERO,
         conclusive: false,
+        candidate_mean: None,
     };
 }
 
@@ -1995,6 +2145,10 @@ fn run_paired_gate(
     opts.eval_meter
         .refund(subject.prepaid_evals.saturating_sub(outcome.evals_run));
     let mean_gain_pct = outcome.mean_gain_pct();
+    let candidate_mean = mean_gain_pct.map(|_| {
+        let sum: f64 = outcome.pairs.iter().map(|pair| pair.candidate).sum();
+        sum / f64::from(gate.reads)
+    });
     let reads_passed = mean_gain_pct.is_some_and(|mean| mean > 0.0 && mean >= gate.bar_pct);
     let verifier = (opts.swarm.verifier && reads_passed).then(|| {
         run_verifier(&VerifierRequest {
@@ -2009,6 +2163,7 @@ fn run_paired_gate(
             pairs: &outcome.pairs,
             mean_gain_pct: mean_gain_pct.unwrap_or(0.0),
             bar_pct: gate.bar_pct,
+            rules_cmd: opts.rules_cmd,
             tag: &format!("{:04}-{}-{}", subject.leg, subject.stage, subject.parent),
         })
     });
@@ -2064,6 +2219,7 @@ fn run_paired_gate(
     ));
     GateDecision {
         passed,
+        candidate_mean,
         verifier_cost,
         // A refusal is worth remembering only when it is a judgement on the candidate: all reads
         // came back, and the verifier (if asked) answered rather than failed.

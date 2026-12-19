@@ -114,6 +114,9 @@ options:
       --change-rules               [nanoflush] on a resumed run, accept rule flags that differ from the ones it was started with
                                    (without rule flags: drop the recorded rules). Rules are recorded in state.json; a resumed
                                    run with no rule flags reuses them, and one with different flags is refused
+            --noise-reads N              [nanoflush] before the first leg, read the current best N times and record how much the evaluator's score
+                                   varies (state.json, history.jsonl, run log); with --paired-reads the log also gives the chance that
+                                   a no-change candidate clears the gate. Not a rule: it changes no decision
       --rules-cmd CMD              [nanoflush] shell command that must exit 0 on a candidate (run in a fresh checkout, like an evaluation)
                                    before it can be promoted; checked before the paired gate
       --verifier                   [nanoflush] with --paired-reads: a candidate that passed the paired reads is also shown to an adversarial
@@ -418,6 +421,7 @@ const fn common_allowed_flags() -> &'static [&'static str] {
         "merge-every",
         "rules-cmd",
         "method",
+        "noise-reads",
     ]
 }
 
@@ -703,6 +707,12 @@ fn execute_legs(
         ));
     }
     let kit_dir = settings.kit.as_deref().map(PathBuf::from);
+    let noise_reads = parsed.parse_u32("noise-reads")?;
+    if noise_reads.is_some_and(|reads| !(2..=1000).contains(&reads)) {
+        return Err(Error::Usage(
+            "--noise-reads must be between 2 and 1000".to_owned(),
+        ));
+    }
 
     run_research_loop(
         &RunOptions {
@@ -736,6 +746,7 @@ fn execute_legs(
                 verifier: settings.verifier,
             },
             rules_cmd: settings.rules_cmd.as_deref(),
+            noise_reads,
         },
         plan,
         state,
@@ -995,6 +1006,7 @@ fn cmd_status(parsed: &ParsedArgs, out: &mut dyn Write) -> Result<()> {
         "total_spent_usd": state.total_spent_usd,
         "evals_used": state.evals_used,
         "fork_settings": state.fork_settings,
+        "noise": state.noise,
         "islands": state.islands,
         "completed_legs": state.completed_legs,
     });

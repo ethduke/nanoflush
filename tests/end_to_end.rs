@@ -2899,6 +2899,23 @@ fn noisy_evaluator_fools_single_eval_greedy_but_not_the_paired_gate() {
     assert_eq!(events.len(), 1);
     assert!(events[0]["mean_gain_pct"].as_f64().unwrap() > 20.0);
     assert_eq!(events[0]["passed"].as_bool(), Some(true));
+    // The score recorded for the new incumbent is the mean of its six paired reads, not the one
+    // read that got it past the screen.
+    let reads: Vec<f64> = events[0]["pairs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|pair| pair["candidate"].as_f64().unwrap())
+        .collect();
+    let paired_mean = reads.iter().sum::<f64>() / 6.0;
+    assert!((improved - paired_mean).abs() < 1e-9);
+    let leg = &status["completed_legs"][0];
+    assert_eq!(leg["incumbent_after"].as_f64(), Some(improved));
+    assert_ne!(
+        leg["leg_best_score"].as_f64(),
+        Some(improved),
+        "the single screen read stays in the leg record as leg_best_score"
+    );
     assert!(
         fs::read_to_string(repo.join("schedule.py"))
             .unwrap()
@@ -3663,10 +3680,11 @@ fn verifier_needs_an_explicit_keep_and_kills_by_default() {
     );
     let prompt = fs::read_to_string(dump.join("verifier-prompt-0.txt")).unwrap();
     for needle in [
-        "--- CURRENT BEST: solver.py ---",
-        "return 1000",
-        "--- CANDIDATE: solver.py ---",
-        "return 900",
+        "--- CHANGES: solver.py (- current best, + candidate,",
+        "@@ current best line 1, candidate line 1 @@",
+        "-    return 1000\n",
+        "+    return 900\n",
+        "--- CANDIDATE IN FULL: solver.py ---\n# candidate\ndef answer():",
         "pair 1: current best = 1000, candidate = 900, gain = +10.000%",
         "pair 2: current best = 1000, candidate = 900, gain = +10.000%",
         "Mean paired gain: +10.000%",
@@ -3725,7 +3743,35 @@ fn verifier_needs_an_explicit_keep_and_kills_by_default() {
             "{mode}: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+        // Only a call that failed outright is tried a second time; a reply is final.
+        assert_eq!(
+            fs::read_to_string(root.join(mode).join("dump/verifier_calls")).unwrap(),
+            if mode == "fail" { "2" } else { "1" },
+            "{mode}"
+        );
     }
+
+    // With --rules-cmd the verifier is told which command enforces the task's rules.
+    let (_, dump, out) = run_swarm_arm(
+        &root.join("with-rules"),
+        VERIFIER_SCRIPT,
+        "keep",
+        &[
+            "--legs",
+            "1",
+            "--paired-reads",
+            "2",
+            "--verifier",
+            "--rules-cmd",
+            "test -f solver.py",
+        ],
+    );
+    assert_run_ok(&out);
+    assert!(
+        fs::read_to_string(dump.join("verifier-prompt-0.txt"))
+            .unwrap()
+            .contains("which the candidate has already passed: `test -f solver.py`")
+    );
 
     // A candidate the paired reads already refuse is never sent to the verifier.
     let (repo, dump, out) = run_swarm_arm(
@@ -4325,5 +4371,114 @@ fn a_budget_leg_that_only_re_read_its_seed_spends_no_verification_read() {
         Some(1),
         "the seed is already verified; the host must not read it again"
     );
+    drop(remove_tree_force(&root));
+}
+
+#[test]
+fn noise_reads_measure_the_evaluator_and_change_no_decision() {
+    let root = make_temp_dir("noise-reads");
+    let stderr_of = |out: &std::process::Output| String::from_utf8_lossy(&out.stderr).into_owned();
+    let events_of = |repo: &Path| -> Vec<Value> {
+        read_json_lines(&repo.join(".nanoflush/history.jsonl"))
+            .into_iter()
+            .filter(|line| line["event"] == "noise_calibration")
+            .collect()
+    };
+
+    // Noisy evaluator: five reads of the unchanged starter show the spread.
+    let (repo, out) = run_noisy_toy_arm(
+        &root.join("noisy"),
+        "noop",
+        &[
+            "--noise-reads",
+            "5",
+            "--paired-reads",
+            "6",
+            "--promote-bar",
+            "1",
+        ],
+    );
+    assert_run_ok(&out);
+    let status = read_status_json(&repo);
+    let noise = &status["noise"];
+    assert_eq!(noise["reads"].as_u64(), Some(5));
+    let (mean, sd_pct) = (
+        noise["mean"].as_f64().unwrap(),
+        noise["sd_pct"].as_f64().unwrap(),
+    );
+    assert!((mean - NOISY_TOY_TRUE_BASELINE).abs() < NOISY_TOY_TRUE_BASELINE * 0.1);
+    assert!(sd_pct > 0.1 && sd_pct < 10.0, "sd {sd_pct}%");
+    assert!(noise["min"].as_f64().unwrap() < mean && mean < noise["max"].as_f64().unwrap());
+    let events = events_of(&repo);
+    assert_eq!(events.len(), 1);
+    let scores: Vec<f64> = events[0]["scores"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|score| score.as_f64().unwrap())
+        .collect();
+    assert_eq!(scores.len(), 5);
+    assert!((scores.iter().sum::<f64>() / 5.0 - mean).abs() < 1e-9);
+    assert_eq!(events[0]["after_leg"].as_u64(), Some(0));
+    let log = stderr_of(&out);
+    assert!(
+        log.contains("nanoflush: noise · 5 reads of the current best: mean "),
+        "{log}"
+    );
+    assert!(
+        log.contains(
+            "a candidate that changes nothing would clear 6 paired reads at bar 1% about "
+        ),
+        "{log}"
+    );
+    // The measurement decides nothing: the comment-only candidate is still refused by the gate,
+    // the recorded score is untouched, and the calibration reads are not in `evals_used`.
+    assert_eq!(status["incumbent_score"], status["baseline_score"]);
+    assert_eq!(
+        status["completed_legs"][0]["gate_rejected"].as_bool(),
+        Some(true)
+    );
+    let (gates, legs) = read_history(&repo);
+    assert_eq!((gates.len(), legs.len()), (1, 1));
+
+    // Deterministic evaluator: no spread, so a no-change candidate never clears a positive bar.
+    let (repo, _, out) = run_swarm_arm(
+        &root.join("exact"),
+        r"[[]]",
+        "keep",
+        &[
+            "--legs",
+            "1",
+            "--noise-reads",
+            "3",
+            "--paired-reads",
+            "2",
+            "--promote-bar",
+            "1",
+        ],
+    );
+    assert_run_ok(&out);
+    let noise = read_status_json(&repo)["noise"].clone();
+    assert_eq!(noise["sd_pct"].as_f64(), Some(0.0));
+    assert_eq!(noise["mean"].as_f64(), Some(1000.0));
+    assert!(stderr_of(&out).contains("sd 0.000% (min 1000, max 1000) · a candidate that changes nothing would clear 2 paired reads at bar 1% about 0.0% of the time"), "{}", stderr_of(&out));
+    assert_eq!(read_status_json(&repo)["evals_used"].as_u64(), Some(0));
+
+    // A later run without the flag keeps and reprints the recorded measurement; no new reads.
+    let out = resume_swarm_arm(&root.join("exact"), r"[[], []]", &[]);
+    assert_run_ok(&out);
+    assert!(stderr_of(&out).contains("nanoflush: noise · 3 reads"));
+    assert_eq!(events_of(&repo).len(), 1);
+
+    // Without the flag nothing is measured or printed.
+    let (repo, _, out) = run_swarm_arm(&root.join("off"), r"[[]]", "keep", &["--legs", "1"]);
+    assert_run_ok(&out);
+    assert!(read_status_json(&repo)["noise"].is_null());
+    assert!(!stderr_of(&out).contains("noise ·"));
+
+    let (_, _, out) = run_swarm_arm(&root.join("bad"), r"[[]]", "keep", &["--noise-reads", "1"]);
+    assert!(!out.status.success());
+    assert!(stderr_of(&out).contains("--noise-reads must be between 2 and 1000"));
+
     drop(remove_tree_force(&root));
 }
