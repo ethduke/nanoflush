@@ -17,6 +17,9 @@ fork flag set, behaviour is upstream's.
 | Every candidate kept, by mechanism | `--archive` | `archive.rs`; `eval.rs` `execute_worker_eval_against_dirs`; `runner.rs` `stage_clean_leg`, `complete_assigned_leg` |
 | Merge legs | `--merge-every M` | `archive.rs` `pick_merge_parent`; `runner.rs` `execute_assigned_leg`, `build_merge_prompt_block`; `workspace.rs` `KitExtra` |
 | Adversarial verifier, kills by default | `--verifier` | `verifier.rs`; `runner.rs` `run_paired_gate` |
+| Rules command before promotion | `--rules-cmd CMD` | `eval.rs` `check_rules_clean`; `runner.rs` `run_rules_check`, both promotion sites |
+| One switch per method | `--method fork-and-flush`, `--method swarm-evolve` | `settings.rs` `ForkSettings::expand_presets`; `cli.rs` `fork_settings_from_flags` |
+| Rules recorded and kept across resumes | `--change-rules` | `settings.rs`; `cli.rs` `resolve_fork_settings`; `runner.rs` `RunState::fork_settings` |
 | Something noisy to test against | — | `examples/toy-schedule-noisy` |
 
 ## Not built yet
@@ -56,49 +59,29 @@ cut.
 - **The verifier is tested on the end-of-leg path only.** The in-flight promotion path calls the
   same function but has no test of its own with `--verifier`.
 
-### 2. `--method` presets
+### Known limits of the presets, the rules command and the recorded rules
 
-One switch per method, each turning on a fixed bundle of the per-rule flags, so an arm cannot be
-run with a rule forgotten and the ledger names the method. The per-rule flags stay for ablations.
+- **The preset defaults are placeholders** (`K = 4`, bar `1%`, `8` evaluations per leg, merge
+  every `3` legs), and so is the split of rules between the two methods. Both are one edit in
+  `settings.rs` once the author confirms them.
+- **A preset cannot be contradicted, only overridden by number.** There are no "off" flags, so
+  `--method swarm-evolve` without the verifier is not expressible; use the per-rule flags.
+- **`--rules-cmd` is not an evaluation**: it is not counted against `--eval-budget`, and it shares
+  the evaluator's timeout.
+- **Changing rules mid-run is all-or-nothing.** `--change-rules` replaces the whole recorded set
+  with what the flags say; a rule not repeated is switched off.
+- **A fixed-budget leg whose worker never evaluates** is resumed until the leg timeout or its
+  cost cap, because only evaluations or minutes end such a leg. Found while writing the preset
+  test; pair `--evals-per-leg` with `--leg-minutes` on real runs.
 
-- Proposed bundles (the split between the two methods is still to be confirmed by the author):
-  `--method fork-and-flush` = `--kit` (required), `--no-hint`, `--evals-per-leg` /
-  `--leg-minutes`, `--paired-reads` + `--promote-bar`;
-  `--method swarm-evolve` = `--archive`, `--merge-every`, `--paired-reads`, `--verifier`
-  (and `--rules-cmd` once built).
-- Numeric values (`K`, the bar, `N`, `M`) need defaults in the preset that an explicit flag
-  overrides; a flag that contradicts the preset should be an error, not a silent override.
-- **`src/cli.rs`** — expand the preset into the same `RunOptions` fields before validation
-  (`SwarmRules` already groups the archive, merge and verifier settings). Record the method name
-  and the expanded settings in `state.json` (see "Persist the fork flags").
-
-### 3. `--rules-cmd CMD`
-
-A user command that must exit `0` on the candidate before promotion (licence headers, banned
-imports, size limits…).
-
-- **`src/eval.rs`** — `run_eval_command` insists on a parseable score. Split out the part that
-  stages a fresh tree and runs a shell command, and add a variant that only checks the exit
-  status. Run it in a fresh tree with the candidate overlaid, like an evaluation.
-- **`src/runner.rs`** — same two promotion sites, before the paired gate (it is cheaper).
-- Rejections should be written to `history.jsonl` as their own event, like `paired_gate`.
-
-### Shared refactor worth doing before `--rules-cmd`
+### 2. One promotion pipeline (refactor)
 
 Promotion is decided in two places with slightly different bookkeeping
 (`complete_assigned_leg` and `verify_and_promote_inflight_candidates`). The paired gate is wired
 into both by hand (the verifier rides inside `run_paired_gate`, so it needed no third wiring).
-Before adding the rules command, pull the sequence
+The rules command is now wired into both by hand as well. Pull the sequence
 "screen → rules → paired reads → verifier → verdict" into one function that both call, returning a
 verdict tied to the parent fingerprint as `GateVerdict` does now.
-
-### Persist the fork flags
-
-Run options are not stored: only the goal, keep files, evaluator, direction and budget live in
-`plan.json`. A run resumed without repeating `--kit` / `--paired-reads` silently continues as the
-upstream arm. Storing the fork settings in `plan.json` (or refusing to resume when they differ
-from the ones recorded in `state.json`) would make arms hard to mix up. Touches `plan.rs`,
-`setup.rs`, `cli.rs` `execute_legs`.
 
 ## Surprises in the upstream code
 
