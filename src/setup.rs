@@ -120,6 +120,7 @@ pub(crate) fn initialize_research_plan(
         timeout_secs: SETUP_TIMEOUT_SECS,
         event_log_path: Some(&log_path),
         referee_hook: None,
+        stop_flag: None,
     };
     let turn = run_agent_turn(&mut req);
     drop(remove_tree_force(&setup_home_dir));

@@ -5,7 +5,7 @@ use std::{
     process::{Command, Stdio},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU8, AtomicU64, Ordering},
         mpsc::{self, RecvTimeoutError},
     },
     thread,
@@ -38,6 +38,7 @@ pub(crate) enum StopReason {
     BudgetReached,
     PlateauReset,
     TimedOut,
+    EvalBudgetReached,
 }
 
 pub(crate) struct LiveRefereeState<'a> {
@@ -191,6 +192,8 @@ pub(crate) struct AgentTurnRequest<'a, 'h, 'r> {
     pub(crate) timeout_secs: u64,
     pub(crate) event_log_path: Option<&'a Path>,
     pub(crate) referee_hook: Option<&'h mut LiveRefereeState<'r>>,
+    /// Set non-zero by the leg's eval server when its evaluation budget is used up.
+    pub(crate) stop_flag: Option<&'a AtomicU8>,
 }
 
 #[derive(Clone, Debug)]
@@ -444,6 +447,13 @@ fn pump_events(
                 terminate_process_group(child);
                 return Ok((StopReason::Completed, telemetry, status.code()));
             }
+        }
+        if req
+            .stop_flag
+            .is_some_and(|flag| flag.load(Ordering::Acquire) != 0)
+        {
+            terminate_process_group(child);
+            return Ok((StopReason::EvalBudgetReached, telemetry, None));
         }
         if started.elapsed() >= deadline {
             terminate_process_group(child);

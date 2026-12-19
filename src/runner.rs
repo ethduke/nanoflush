@@ -18,9 +18,9 @@ use crate::{
     cost::NanoUsd,
     error::{Error, Result},
     eval::{
-        PairedEvalRequest, PairedRead, PoolEvalLogger, SavedScore, WorkerEvalServer,
-        WorkerEvalSpec, acquire_leg_checkpoint_lock, current_unix_ms, evaluate_clean,
-        evaluate_paired,
+        EVAL_STOP_NONE, LegEvalControl, PairedEvalRequest, PairedRead, PoolEvalLogger, SavedScore,
+        WorkerEvalServer, WorkerEvalSpec, acquire_leg_checkpoint_lock, current_unix_ms,
+        evaluate_clean, evaluate_paired,
     },
     plan::{HintTier, Plan, SwarmMode, TargetChoice, format_score, select_hint_tier},
     referee::{
@@ -89,6 +89,18 @@ pub struct LegRecord {
     /// candidate even though its single verified score beat the incumbent (absent otherwise).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub gate_rejected: bool,
+    /// Evaluations the worker was granted in this leg, valid or not (recorded only when
+    /// `--evals-per-leg` or `--leg-minutes` is set).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_evals: Option<u32>,
+}
+
+/// `--evals-per-leg N` / `--leg-minutes M`: a leg runs to a fixed budget instead of being ended
+/// by the referee or by the worker's first wrap-up.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct LegBudget {
+    pub(crate) evals: Option<u32>,
+    pub(crate) minutes: Option<f64>,
 }
 
 /// `--paired-reads K --promote-bar P`: promotion gate configuration.
@@ -188,6 +200,8 @@ pub(crate) struct RunOptions<'a> {
     pub(crate) paired_gate: Option<PairedGate>,
     /// `--no-hint`: never give a leg a numeric stretch target (no stretch-hint model call).
     pub(crate) no_hint: bool,
+    /// `--evals-per-leg` / `--leg-minutes`: `None` keeps upstream leg endings.
+    pub(crate) leg_budget: Option<LegBudget>,
 }
 
 struct SharedPool {
@@ -232,6 +246,7 @@ struct StagedLeg<'a> {
     isolated_home: IsolatedAgentHome,
     eval_server: Option<WorkerEvalServer>,
     kit_files: Option<Vec<String>>,
+    eval_control: Arc<LegEvalControl>,
 }
 
 pub(crate) fn load_or_init_state(
@@ -982,6 +997,7 @@ struct ExecutedLeg {
     referee_checks: Vec<RefereeCheckRecord>,
     verified_best: Option<(f64, PathBuf, u64)>,
     kit_files: Option<u32>,
+    worker_evals: Option<u32>,
 }
 
 fn execute_assigned_leg(
@@ -1041,6 +1057,7 @@ fn execute_assigned_leg(
                 referee_checks: Vec::new(),
                 verified_best: None,
                 kit_files: None,
+                worker_evals: None,
             });
         }
     }
@@ -1056,6 +1073,7 @@ fn execute_assigned_leg(
             referee_checks: Vec::new(),
             verified_best: None,
             kit_files: None,
+            worker_evals: None,
         });
     }
     let island_id = u32::try_from(assignment.island_idx + 1).unwrap_or(u32::MAX);
@@ -1096,6 +1114,9 @@ fn execute_assigned_leg(
         &staged.leg_root,
         seed_hash,
         assignment.leg_number,
+        // Under an evaluation budget only candidates the worker spent an evaluation on count;
+        // harvesting its last unevaluated edit would hand it one extra read.
+        opts.leg_budget.is_none_or(|budget| budget.evals.is_none()),
     );
     drop(remove_tree_force(&staged.leg_root));
 
@@ -1123,6 +1144,9 @@ fn execute_assigned_leg(
             .kit_files
             .as_ref()
             .map(|files| u32::try_from(files.len()).unwrap_or(u32::MAX)),
+        worker_evals: opts
+            .leg_budget
+            .map(|_| u32::try_from(staged.eval_control.worker_evals()).unwrap_or(u32::MAX)),
     })
 }
 
@@ -1399,6 +1423,7 @@ fn complete_assigned_leg(
         stop_reason: executed.stop_reason,
         referee_checks: executed.referee_checks,
         kit_files: executed.kit_files,
+        worker_evals: executed.worker_evals,
         gate_rejected: gate_verdicts.iter().any(|verdict| !verdict.passed)
             && !improved_island
             && !improved_global,
@@ -1683,12 +1708,18 @@ fn stage_clean_leg<'a>(
     };
 
     let island_id = pool_logger.island;
+    let eval_control = Arc::new(LegEvalControl::new(
+        opts.leg_budget
+            .and_then(|budget| budget.evals)
+            .map(u64::from),
+    ));
     let (server, bin_dir) = WorkerEvalServer::start(
         base_dir,
         &leg_root,
         host_leg_dir.clone(),
         spec,
         Some(pool_logger),
+        Arc::clone(&eval_control),
     )?;
     let eval_server = Some(server);
     let eval_checkpoint_dir = host_leg_dir.clone();
@@ -1711,6 +1742,7 @@ fn stage_clean_leg<'a>(
         isolated_home,
         eval_server,
         kit_files,
+        eval_control,
     })
 }
 
@@ -1757,8 +1789,22 @@ fn execute_single_leg_turn(
         referee_spent: NanoUsd::ZERO,
     };
 
-    let initial_prompt =
-        build_worker_prompt(plan, starting_score, ctx.target, ctx.kit_files.as_deref());
+    let initial_prompt = build_worker_prompt(
+        plan,
+        starting_score,
+        ctx.target,
+        ctx.kit_files.as_deref(),
+        opts.leg_budget,
+    );
+    let fixed_budget = opts.leg_budget.is_some();
+    let timeout_label = if opts
+        .leg_budget
+        .is_some_and(|budget| budget.minutes.is_some())
+    {
+        "time_budget_reached"
+    } else {
+        "timeout"
+    };
     let pool_watch = live_budget.map(|budget| PoolBudgetWatch {
         budget,
         slot_idx: ctx.slot_idx,
@@ -1774,7 +1820,7 @@ fn execute_single_leg_turn(
     let stop_reason = loop {
         let elapsed_wall = leg_started.elapsed().as_secs();
         if elapsed_wall >= opts.leg_timeout_secs {
-            break "timeout";
+            break timeout_label;
         }
         let remaining_timeout_secs = opts.leg_timeout_secs.saturating_sub(elapsed_wall).max(1);
         ref_state.turn_time_offset_secs = leg_started
@@ -1812,6 +1858,7 @@ fn execute_single_leg_turn(
             timeout_secs: remaining_timeout_secs,
             event_log_path: Some(&log_path),
             referee_hook: hook_opt,
+            stop_flag: Some(ctx.eval_control.stop_flag()),
         };
         let outcome = run_agent_turn(&mut req)?;
         if !is_resumed_turn
@@ -1857,6 +1904,11 @@ fn execute_single_leg_turn(
         if outcome.stop_reason == StopReason::PlateauReset {
             break "plateau_reset";
         }
+        if outcome.stop_reason == StopReason::EvalBudgetReached
+            || ctx.eval_control.stop_code() != EVAL_STOP_NONE
+        {
+            break "eval_budget_reached";
+        }
         if outcome.stop_reason == StopReason::BudgetReached
             || total_spent >= ctx.leg_cap
             || live_budget.is_some_and(LivePoolBudget::refresh_and_exceeded)
@@ -1866,7 +1918,7 @@ fn execute_single_leg_turn(
         if outcome.stop_reason == StopReason::TimedOut
             || leg_started.elapsed().as_secs() >= opts.leg_timeout_secs
         {
-            break "timeout";
+            break timeout_label;
         }
         if outcome.exit_code == Some(DRAIN_EXIT_CODE) {
             break "completed";
@@ -1878,7 +1930,9 @@ fn execute_single_leg_turn(
             break "turn_error_reset";
         }
 
-        if !opts.referee_enabled || session_id.is_none() {
+        // Upstream resumes a worker that wrapped up early only when the referee agrees. A fixed
+        // leg budget resumes it unconditionally until the budget is used up.
+        if (!opts.referee_enabled && !fixed_budget) || session_id.is_none() {
             break "completed";
         }
         if !is_resumed_turn
@@ -1894,10 +1948,11 @@ fn execute_single_leg_turn(
             break "completed";
         }
 
-        let should_reset = ref_state.evaluate_turn_boundary_reset(
-            outcome.telemetry.live_context_tokens(),
-            cumulative_telemetry_elapsed,
-        );
+        let should_reset = !fixed_budget
+            && ref_state.evaluate_turn_boundary_reset(
+                outcome.telemetry.live_context_tokens(),
+                cumulative_telemetry_elapsed,
+            );
         total_spent = cumulative_worker_spent.saturating_add(ref_state.referee_spent);
         if let Some(lb) = live_budget {
             lb.set_slot_inflight(ctx.slot_idx, hint_cost.saturating_add(total_spent).nano());
@@ -1972,6 +2027,7 @@ fn harvest_leg_candidates(
     leg_root: &Path,
     seed_hash: Option<u64>,
     leg_number: u32,
+    include_work_dir: bool,
 ) -> Option<(f64, PathBuf, u64)> {
     let base_dir = state_dir.join("base");
     let verify_scratch = state_dir
@@ -1983,7 +2039,7 @@ fn harvest_leg_candidates(
         sources.push(checkpoint_dir);
     }
     let work_dir = leg_root.join("work");
-    if work_dir.is_dir() {
+    if include_work_dir && work_dir.is_dir() {
         let work_hash = hash_keep_files(&work_dir, &plan.keep).ok();
         let same_as_seed = seed_hash.is_some() && work_hash == seed_hash;
         let same_as_checkpoint = sources
@@ -2061,11 +2117,30 @@ fn build_kit_prompt_block(kit_files: &[String]) -> String {
     )
 }
 
+/// Extra prompt paragraph appended only when `--evals-per-leg` / `--leg-minutes` is set.
+fn build_budget_prompt_block(budget: LegBudget) -> String {
+    let limit = match (budget.evals, budget.minutes) {
+        (Some(evals), Some(minutes)) => {
+            format!("after {evals} evaluations or after {minutes} minutes, whichever comes first")
+        }
+        (Some(evals), None) => format!("after {evals} evaluations"),
+        (None, Some(minutes)) => format!("after {minutes} minutes"),
+        (None, None) => return String::new(),
+    };
+    let eval_note = if budget.evals.is_some() {
+        " Every `nanoclimb-eval` call counts, valid or not, so decide what each one is for."
+    } else {
+        ""
+    };
+    format!("\n\nBudget: this session ends {limit}.{eval_note}")
+}
+
 fn build_worker_prompt(
     plan: &Plan,
     starting_score: f64,
     target: Option<f64>,
     kit_files: Option<&[String]>,
+    leg_budget: Option<LegBudget>,
 ) -> String {
     let files = plan.keep.join(", ");
     let unit = unit_pad(&plan.unit);
@@ -2088,6 +2163,9 @@ fn build_worker_prompt(
     };
 
     let kit_block = kit_files.map(build_kit_prompt_block).unwrap_or_default();
+    let budget_block = leg_budget
+        .map(build_budget_prompt_block)
+        .unwrap_or_default();
     format!(
         "Task: {}\n\n\
          Submission file(s): `{files}` (current verified score: {start_str}{unit}).\n\n\
@@ -2102,7 +2180,7 @@ fn build_worker_prompt(
            rely on temporary helper files.\n\
          - Feel free to build fast diagnostics, explore structural tradeoffs, or completely \
            rethink the architecture and data layout from scratch—do not wrap up early after a \
-           modest improvement.{kit_block}",
+           modest improvement.{kit_block}{budget_block}",
         plan.goal,
     )
 }

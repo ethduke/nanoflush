@@ -2932,3 +2932,195 @@ fn no_hint_flag_keeps_every_leg_unhinted() {
 
     drop(remove_tree_force(&root));
 }
+
+/// Runs the mock worker in `tests/fixtures/mock_budget_nanocode.py` on the sample repo. Returns
+/// the repo, the directory the mock dumps its observations into, and the process output.
+fn run_budget_arm(
+    root: &Path,
+    worker_mode: &str,
+    eval_cmd: &str,
+    extra: &[&str],
+) -> (PathBuf, PathBuf, std::process::Output) {
+    fs::create_dir_all(root).expect("create arm root");
+    let repo = stage_sample_repo(root);
+    let dump = root.join("dump");
+    fs::create_dir_all(&dump).expect("create dump dir");
+    let mock_nc = root.join("mock_budget_nanocode.py");
+    write_executable(&mock_nc, include_str!("fixtures/mock_budget_nanocode.py"));
+    let mut args = vec![
+        "--cd",
+        repo.to_str().unwrap(),
+        "--nc",
+        mock_nc.to_str().unwrap(),
+        "--keep",
+        "solver.py",
+        "--eval",
+        eval_cmd,
+        "--min",
+        "--unit",
+        "cycles",
+        "--yes",
+    ];
+    args.extend_from_slice(extra);
+    args.push("Minimize cycles in solver.py");
+    let out = Command::new(env!("CARGO_BIN_EXE_nanoflush"))
+        .env("NANOFLUSH_TEST_WORKER_MODE", worker_mode)
+        .env("NANOFLUSH_TEST_DUMP", &dump)
+        .args(&args)
+        .output()
+        .expect("run budget arm");
+    (repo, dump, out)
+}
+
+fn read_json_lines(path: &Path) -> Vec<Value> {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("json line"))
+        .collect()
+}
+
+const SAMPLE_EVAL: &str = "PYTHONPATH=. python3 tests/verify.py";
+
+#[test]
+fn fixed_leg_budgets_end_legs_on_evals_or_minutes_and_resume_early_wrap_ups() {
+    let root = make_temp_dir("leg-budget");
+
+    // Arm A (upstream, --no-referee): the leg is over when the worker first stops talking.
+    let (repo, dump, out) = run_budget_arm(
+        &root.join("default"),
+        "step",
+        SAMPLE_EVAL,
+        &["--legs", "1", "--no-referee"],
+    );
+    assert_run_ok(&out);
+    let (_, legs) = read_history(&repo);
+    assert_eq!(legs[0]["stop_reason"].as_str(), Some("completed"));
+    assert_eq!(legs[0]["turns"].as_u64(), Some(1));
+    assert_eq!(legs[0]["leg_best_score"].as_f64(), Some(950.0));
+    assert!(legs[0].get("worker_evals").is_none());
+    let default_prompt = fs::read_to_string(dump.join("prompt-0.txt")).unwrap();
+    assert!(!default_prompt.contains("Budget:"));
+
+    // Arm B (--evals-per-leg 3): the same worker wraps up after one evaluation each turn and is
+    // resumed until the third evaluation, which ends the leg.
+    let (repo, dump, out) = run_budget_arm(
+        &root.join("evals-step"),
+        "step",
+        SAMPLE_EVAL,
+        &["--legs", "1", "--evals-per-leg", "3"],
+    );
+    assert_run_ok(&out);
+    let (_, legs) = read_history(&repo);
+    assert_eq!(legs[0]["stop_reason"].as_str(), Some("eval_budget_reached"));
+    assert_eq!(legs[0]["turns"].as_u64(), Some(3));
+    assert_eq!(legs[0]["worker_evals"].as_u64(), Some(3));
+    assert_eq!(legs[0]["leg_best_score"].as_f64(), Some(850.0));
+    assert!(
+        legs[0]["referee_checks"].is_null(),
+        "a fixed budget replaces the referee"
+    );
+    assert_eq!(
+        read_status_json(&repo)["incumbent_score"].as_f64(),
+        Some(850.0)
+    );
+    let turns = read_json_lines(&dump.join("turns.log"));
+    let resumed: Vec<bool> = turns
+        .iter()
+        .map(|t| t["resumed"].as_bool().unwrap())
+        .collect();
+    assert_eq!(resumed, [false, true, true]);
+    let prompt = fs::read_to_string(dump.join("prompt-0.txt")).unwrap();
+    assert_eq!(
+        prompt.strip_prefix(default_prompt.as_str()),
+        Some(
+            "\n\nBudget: this session ends after 3 evaluations. Every `nanoclimb-eval` call \
+             counts, valid or not, so decide what each one is for."
+        ),
+        "the budget prompt is the default prompt plus one paragraph"
+    );
+
+    // Arm C (--evals-per-leg 3, a worker that would evaluate eight times in one turn): exactly
+    // three evaluations run; anything after that is refused and the worker is stopped.
+    let (repo, dump, out) = run_budget_arm(
+        &root.join("evals-greedy"),
+        "greedy",
+        SAMPLE_EVAL,
+        &["--legs", "1", "--evals-per-leg", "3"],
+    );
+    assert_run_ok(&out);
+    let (_, legs) = read_history(&repo);
+    assert_eq!(legs[0]["stop_reason"].as_str(), Some("eval_budget_reached"));
+    assert_eq!(legs[0]["turns"].as_u64(), Some(1));
+    assert_eq!(legs[0]["worker_evals"].as_u64(), Some(3));
+    assert_eq!(legs[0]["leg_best_score"].as_f64(), Some(850.0));
+    let attempts = read_json_lines(&dump.join("evals.log"));
+    assert!(attempts.len() >= 3 && attempts.len() < 8, "{attempts:?}");
+    for (idx, attempt) in attempts.iter().enumerate() {
+        if idx < 3 {
+            assert_eq!(attempt["rc"].as_i64(), Some(0), "{attempt}");
+        } else {
+            assert_ne!(attempt["rc"].as_i64(), Some(0), "{attempt}");
+            assert!(
+                attempt["stderr"]
+                    .as_str()
+                    .unwrap()
+                    .contains("evaluation budget is used up (3 of 3)"),
+                "{attempt}"
+            );
+        }
+    }
+    let pool_evals = read_json_lines(&repo.join(".nanoflush/eval_events.jsonl"));
+    assert_eq!(pool_evals.len(), 3);
+
+    // Arm D (--leg-minutes): a worker that goes idle is stopped at the time budget and its
+    // evaluated candidate is still harvested.
+    let started = std::time::Instant::now();
+    let (repo, dump, out) = run_budget_arm(
+        &root.join("minutes"),
+        "sleep",
+        SAMPLE_EVAL,
+        &["--legs", "1", "--leg-minutes", "0.05"],
+    );
+    assert_run_ok(&out);
+    assert!(
+        started.elapsed().as_secs() < 30,
+        "leg must end at 3 s, not at the mock's 60 s"
+    );
+    let (_, legs) = read_history(&repo);
+    assert_eq!(legs[0]["stop_reason"].as_str(), Some("time_budget_reached"));
+    assert_eq!(legs[0]["worker_evals"].as_u64(), Some(1));
+    assert_eq!(
+        read_status_json(&repo)["incumbent_score"].as_f64(),
+        Some(950.0)
+    );
+    assert!(
+        fs::read_to_string(dump.join("prompt-0.txt"))
+            .unwrap()
+            .ends_with("\n\nBudget: this session ends after 0.05 minutes.")
+    );
+
+    // Flag validation.
+    for (bad, needle) in [
+        (
+            &["--evals-per-leg", "0"][..],
+            "--evals-per-leg must be at least 1",
+        ),
+        (&["--leg-minutes", "0"][..], "positive number of minutes"),
+        (
+            &["--leg-minutes", "5", "--leg-timeout", "60"][..],
+            "cannot set both --leg-minutes and --leg-timeout",
+        ),
+    ] {
+        let (_, _, out) = run_budget_arm(&root.join("bad"), "step", SAMPLE_EVAL, bad);
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(needle),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        drop(remove_tree_force(&root.join("bad")));
+    }
+
+    drop(remove_tree_force(&root));
+}

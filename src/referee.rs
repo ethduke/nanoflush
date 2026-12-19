@@ -130,6 +130,7 @@ pub(crate) fn evaluate_two_gate_referee(
         timeout_secs: REFEREE_TIMEOUT_SECS,
         event_log_path: None,
         referee_hook: None,
+        stop_flag: None,
     };
     let turn = run_agent_turn(&mut turn_req);
     drop(remove_tree_force(&temp_root));
@@ -468,6 +469,7 @@ pub(crate) fn generate_dynamic_stretch_target(req: &StretchHintRequest<'_>) -> (
         timeout_secs: HINT_TIMEOUT_SECS,
         event_log_path: None,
         referee_hook: None,
+        stop_flag: None,
     };
     let turn = run_agent_turn(&mut turn_req);
     drop(remove_tree_force(&temp_root));

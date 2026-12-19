@@ -16,7 +16,7 @@ use crate::{
     plan::{Direction, Plan, SwarmMode, TargetChoice, format_score},
     referee::{DEFAULT_REFEREE_THINKING, DEFAULT_REFEREE_WALL_INTERVAL_SECS},
     runner::{
-        PairedGate, RunOptions, RunState, default_base_threshold, load_or_init_state,
+        LegBudget, PairedGate, RunOptions, RunState, default_base_threshold, load_or_init_state,
         run_research_loop, unit_pad,
     },
     setup::{SetupOptions, initialize_research_plan, load_plan},
@@ -89,6 +89,9 @@ options:
       --eval-timeout SECS          per-evaluation timeout in seconds (default: 300)
       --leg-timeout SECS           per-leg wall-clock safety limit in seconds (default: 7200)
       --kit DIR                    [nanoflush] copy DIR read-only into every fresh leg workspace as kit/ and mention it in the worker prompt
+      --evals-per-leg N            [nanoflush] fixed leg budget: a leg ends once the worker has used N evaluations (implies --no-referee;
+                                   a worker that wraps up early is resumed until the budget is used up)
+      --leg-minutes M              [nanoflush] fixed leg budget: a leg ends after M minutes of wall-clock (implies --no-referee; same resume rule)
       --no-hint                    [nanoflush] never give a leg a numeric stretch target (skips the stretch-hint model call)
       --paired-reads K             [nanoflush] promotion gate: before a candidate replaces the global or island best, evaluate
                                    parent and candidate back to back K times in fresh trees (default: off = single-eval greedy)
@@ -379,6 +382,8 @@ const fn common_allowed_flags() -> &'static [&'static str] {
         "kit",
         "paired-reads",
         "promote-bar",
+        "evals-per-leg",
+        "leg-minutes",
     ]
 }
 
@@ -625,9 +630,18 @@ fn execute_legs(
     if context_window_override == Some(0) {
         return Err(Error::Usage("--context-window must be >= 1".to_owned()));
     }
-    let leg_timeout_secs = parsed.parse_u64("leg-timeout", DEFAULT_LEG_TIMEOUT_SECS)?;
+    let mut leg_timeout_secs = parsed.parse_u64("leg-timeout", DEFAULT_LEG_TIMEOUT_SECS)?;
     if leg_timeout_secs == 0 {
         return Err(Error::Usage("--leg-timeout must be >= 1".to_owned()));
+    }
+    let leg_budget = parse_leg_budget(parsed)?;
+    if let Some(minutes) = leg_budget.and_then(|budget| budget.minutes) {
+        if parsed.one("leg-timeout")?.is_some() {
+            return Err(Error::Usage(
+                "cannot set both --leg-minutes and --leg-timeout".to_owned(),
+            ));
+        }
+        leg_timeout_secs = minutes_to_whole_secs(minutes);
     }
     let paired_gate = parse_paired_gate(parsed)?;
     if parsed.flag("no-hint") && parsed.flag("hint-first-leg") {
@@ -658,7 +672,7 @@ fn execute_legs(
             leg_budget_override,
             total_budget_cap,
             base_plateau_threshold,
-            referee_enabled: !parsed.flag("no-referee"),
+            referee_enabled: !parsed.flag("no-referee") && leg_budget.is_none(),
             referee_wall_interval_secs,
             context_window_override,
             leg_timeout_secs,
@@ -666,11 +680,40 @@ fn execute_legs(
             kit_dir: kit_dir.as_deref(),
             paired_gate,
             no_hint: parsed.flag("no-hint"),
+            leg_budget,
         },
         plan,
         state,
         err_out,
     )
+}
+
+fn parse_leg_budget(parsed: &ParsedArgs) -> Result<Option<LegBudget>> {
+    let evals = parsed.parse_u32("evals-per-leg")?;
+    if evals == Some(0) {
+        return Err(Error::Usage(
+            "--evals-per-leg must be at least 1".to_owned(),
+        ));
+    }
+    let minutes = match parsed.one("leg-minutes")? {
+        None => None,
+        Some(raw) => match raw.trim().parse::<f64>() {
+            Ok(val) if val.is_finite() && val > 0.0 && val <= 100_000.0 => Some(val),
+            _ => {
+                return Err(Error::Usage(format!(
+                    "--leg-minutes must be a positive number of minutes, got {raw:?}"
+                )));
+            }
+        },
+    };
+    Ok((evals.is_some() || minutes.is_some()).then_some(LegBudget { evals, minutes }))
+}
+
+/// Rounds a validated `--leg-minutes` value up to whole seconds (at least one).
+fn minutes_to_whole_secs(minutes: f64) -> u64 {
+    std::time::Duration::try_from_secs_f64(minutes * 60.0).map_or(1, |dur| {
+        (dur.as_secs() + u64::from(dur.subsec_nanos() > 0)).max(1)
+    })
 }
 
 fn parse_paired_gate(parsed: &ParsedArgs) -> Result<Option<PairedGate>> {

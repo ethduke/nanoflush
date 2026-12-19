@@ -5,7 +5,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -557,6 +557,73 @@ fn execute_worker_eval_against_dirs(
     Ok((stdout_txt, stderr_txt))
 }
 
+pub(crate) const EVAL_STOP_NONE: u8 = 0;
+pub(crate) const EVAL_STOP_LEG: u8 = 1;
+
+/// Per-leg accounting of worker-initiated evaluations (`--evals-per-leg`). Shared between the
+/// leg's eval server, which admits or refuses each request, and the runner, which ends the leg
+/// once `stop_code` is set.
+pub(crate) struct LegEvalControl {
+    per_leg_cap: Option<u64>,
+    started: AtomicU64,
+    finished: AtomicU64,
+    stop: AtomicU8,
+}
+
+impl LegEvalControl {
+    pub(crate) const fn new(per_leg_cap: Option<u64>) -> Self {
+        Self {
+            per_leg_cap,
+            started: AtomicU64::new(0),
+            finished: AtomicU64::new(0),
+            stop: AtomicU8::new(EVAL_STOP_NONE),
+        }
+    }
+
+    /// Admits one worker evaluation, or returns the message shown to the worker. Called only from
+    /// the eval server's dispatch loop, so admissions are decided one at a time.
+    fn admit(&self) -> std::result::Result<(), String> {
+        let started = self.started.load(Ordering::Acquire);
+        if let Some(cap) = self.per_leg_cap
+            && started >= cap
+        {
+            return Err(format!(
+                "this session's evaluation budget is used up ({cap} of {cap}); the session is ending"
+            ));
+        }
+        self.started.store(started + 1, Ordering::Release);
+        Ok(())
+    }
+
+    /// Marks one admitted evaluation as finished; the leg stops once the last one allowed is done.
+    fn finish(&self) {
+        let finished = self.finished.fetch_add(1, Ordering::AcqRel) + 1;
+        if self.per_leg_cap.is_some_and(|cap| finished >= cap) {
+            self.request_stop(EVAL_STOP_LEG);
+        }
+    }
+
+    /// Asks the runner to end the leg; the first reason given wins.
+    fn request_stop(&self, code: u8) {
+        let _ =
+            self.stop
+                .compare_exchange(EVAL_STOP_NONE, code, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    pub(crate) const fn stop_flag(&self) -> &AtomicU8 {
+        &self.stop
+    }
+
+    pub(crate) fn stop_code(&self) -> u8 {
+        self.stop.load(Ordering::Acquire)
+    }
+
+    /// Number of evaluations the worker was granted in this leg (valid or not).
+    pub(crate) fn worker_evals(&self) -> u64 {
+        self.started.load(Ordering::Acquire)
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 struct IpcEvalRequest {
     req_id: String,
@@ -588,6 +655,7 @@ impl WorkerEvalServer {
         host_leg_dir: PathBuf,
         mut spec: WorkerEvalSpec,
         pool_logger: Option<PoolEvalLogger>,
+        control: Arc<LegEvalControl>,
     ) -> Result<(Self, PathBuf)> {
         if spec.started_unix_ms == 0 {
             spec.started_unix_ms = current_unix_ms();
@@ -658,16 +726,22 @@ impl WorkerEvalServer {
                         let host_c = host_leg_dir.clone();
                         let spec_c = Arc::clone(&spec_arc);
                         let pl_c = pool_logger.clone();
-                        thread::spawn(move || {
-                            handle_ipc_eval_request(
-                                &claim_path,
-                                &base_c,
-                                &work_c,
-                                &ipc_c,
-                                &host_c,
-                                &spec_c,
-                                pl_c.as_ref(),
-                            );
+                        let admitted = control.admit();
+                        let control_c = Arc::clone(&control);
+                        thread::spawn(move || match admitted {
+                            Ok(()) => {
+                                handle_ipc_eval_request(
+                                    &claim_path,
+                                    &base_c,
+                                    &work_c,
+                                    &ipc_c,
+                                    &host_c,
+                                    &spec_c,
+                                    pl_c.as_ref(),
+                                );
+                                control_c.finish();
+                            }
+                            Err(reason) => deny_ipc_eval_request(&claim_path, &ipc_c, reason),
                         });
                     }
                 }
@@ -750,6 +824,28 @@ fn handle_ipc_eval_request(
         },
     };
     drop(write_json_atomic(&resp_path, &resp));
+}
+
+/// Answers a refused worker evaluation with `reason` without running the evaluator.
+fn deny_ipc_eval_request(claim_path: &Path, ipc_dir: &Path, reason: String) {
+    let raw_bytes = fs::read(claim_path);
+    drop(fs::remove_file(claim_path));
+    let Ok(bytes) = raw_bytes else {
+        return;
+    };
+    let Ok(req) = serde_json::from_slice::<IpcEvalRequest>(&bytes) else {
+        return;
+    };
+    let resp = IpcEvalResponse {
+        ok: false,
+        stdout: String::new(),
+        stderr: String::new(),
+        error: reason,
+    };
+    drop(write_json_atomic(
+        &ipc_dir.join(format!("resp-{}.json", req.req_id)),
+        &resp,
+    ));
 }
 
 fn resolve_safe_staged_rel(ipc_dir: &Path, raw_rel: &str) -> Result<PathBuf> {
