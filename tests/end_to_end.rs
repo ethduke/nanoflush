@@ -2736,3 +2736,157 @@ fn paired_gate_also_guards_live_inflight_seed_promotion() {
 
     drop(remove_tree_force(&root));
 }
+
+/// Runs one leg of the mock worker in `tests/fixtures/mock_noisy_toy_nanocode.py` against a copy
+/// of `examples/toy-schedule-noisy`, replaying the evaluator's jitter from `NOISY_TOY_SEED`.
+fn run_noisy_toy_arm(
+    root: &Path,
+    worker_mode: &str,
+    extra: &[&str],
+) -> (PathBuf, std::process::Output) {
+    let repo = root.join("repo");
+    fs::create_dir_all(&repo).expect("create noisy toy repo");
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/toy-schedule-noisy");
+    for name in ["schedule.py", "eval.py"] {
+        fs::copy(example.join(name), repo.join(name)).expect("copy noisy toy example file");
+    }
+    let mock_nc = root.join("mock_noisy_toy_nanocode.py");
+    write_executable(
+        &mock_nc,
+        include_str!("fixtures/mock_noisy_toy_nanocode.py"),
+    );
+    let eval_cmd = format!(
+        "NANOFLUSH_NOISE_SEED={NOISY_TOY_SEED} NANOFLUSH_NOISE_COUNTER='{}' python3 eval.py",
+        root.join("noise.counter").display()
+    );
+    let mut args = vec![
+        "--cd",
+        repo.to_str().unwrap(),
+        "--nc",
+        mock_nc.to_str().unwrap(),
+        "--keep",
+        "schedule.py",
+        "--eval",
+        eval_cmd.as_str(),
+        "--min",
+        "--unit",
+        "cycles",
+        "--legs",
+        "1",
+        "--no-referee",
+        "--yes",
+    ];
+    args.extend_from_slice(extra);
+    args.push("Minimize VLIW clock cycles for n=64 in schedule.py");
+    let out = Command::new(env!("CARGO_BIN_EXE_nanoflush"))
+        .env("NANOFLUSH_TEST_WORKER_MODE", worker_mode)
+        .args(&args)
+        .output()
+        .expect("run noisy toy arm");
+    (repo, out)
+}
+
+/// Jitter seed for the noisy toy test. The evaluator replays one draw per call, so the outcome
+/// is deterministic for a fixed order of evaluations (1 baseline, 6 worker reads, 1 harvest
+/// verification, then the paired reads). With this seed the baseline read is `448.985` and the
+/// harvest read is `428.575` for a file whose true score is still `448`. If a change adds or
+/// removes an evaluation before the gate, pick a seed again (any seed where the default arm
+/// promotes) rather than loosening the assertions.
+const NOISY_TOY_SEED: u32 = 9;
+const NOISY_TOY_TRUE_BASELINE: f64 = 448.0;
+
+#[test]
+fn noisy_evaluator_fools_single_eval_greedy_but_not_the_paired_gate() {
+    let root = make_temp_dir("noisy-toy");
+    let gate = ["--paired-reads", "6", "--promote-bar", "1"];
+    let comment_only = |repo: &Path, rel: &str| {
+        let text = fs::read_to_string(repo.join(rel)).unwrap();
+        let original = include_str!("../examples/toy-schedule-noisy/schedule.py");
+        text.strip_prefix(original)
+            .is_some_and(|tail| tail.trim() == "# retuned (no functional change)")
+    };
+
+    // Arm A (upstream default): a comment-only edit is promoted on one lucky read.
+    let (repo, out) = run_noisy_toy_arm(&root.join("greedy"), "noop", &[]);
+    assert_run_ok(&out);
+    let status = read_status_json(&repo);
+    let baseline = status["baseline_score"].as_f64().unwrap();
+    let promoted = status["incumbent_score"].as_f64().unwrap();
+    assert!(
+        (baseline - NOISY_TOY_TRUE_BASELINE).abs() < NOISY_TOY_TRUE_BASELINE * 0.1,
+        "baseline read {baseline} should be the true 448 plus jitter"
+    );
+    assert!(
+        promoted < baseline * 0.97,
+        "single-eval greedy should record a >3% 'gain' ({baseline} -> {promoted}); see NOISY_TOY_SEED"
+    );
+    assert_eq!(status["incumbent_leg"].as_u64(), Some(1));
+    assert_eq!(
+        status["completed_legs"][0]["improved_incumbent"].as_bool(),
+        Some(true)
+    );
+    // ...yet the promoted file is the starter schedule plus a comment: true score unchanged.
+    assert!(comment_only(&repo, ".nanoflush/best/schedule.py"));
+    assert!(comment_only(&repo, "schedule.py"));
+    let (events, _) = read_history(&repo);
+    assert!(events.is_empty());
+
+    // Arm B (paired gate): identical jitter sequence up to the gate, so the same lucky read
+    // passes the single-eval screen, but six back-to-back pairs show no gain and it is refused.
+    let (repo, out) = run_noisy_toy_arm(&root.join("gated"), "noop", &gate);
+    assert_run_ok(&out);
+    let status = read_status_json(&repo);
+    assert_eq!(status["baseline_score"].as_f64(), Some(baseline));
+    assert_eq!(status["incumbent_score"].as_f64(), Some(baseline));
+    assert!(status["incumbent_leg"].is_null());
+    let leg = &status["completed_legs"][0];
+    assert_eq!(leg["leg_best_score"].as_f64(), Some(promoted));
+    assert_eq!(leg["improved_incumbent"].as_bool(), Some(false));
+    assert_eq!(leg["gate_rejected"].as_bool(), Some(true));
+    assert!(!comment_only(&repo, ".nanoflush/best/schedule.py"));
+    assert_eq!(
+        fs::read_to_string(repo.join("schedule.py")).unwrap(),
+        include_str!("../examples/toy-schedule-noisy/schedule.py"),
+        "the workspace keeps the parent"
+    );
+    let (events, _) = read_history(&repo);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["candidate_screen_score"].as_f64(), Some(promoted));
+    let pairs = events[0]["pairs"].as_array().unwrap();
+    assert_eq!(pairs.len(), 6);
+    for pair in pairs {
+        // Both sides of every pair are the same true 448 seen through different jitter.
+        for side in ["parent", "candidate"] {
+            let read = pair[side].as_f64().unwrap();
+            assert!((read - NOISY_TOY_TRUE_BASELINE).abs() < NOISY_TOY_TRUE_BASELINE * 0.1);
+        }
+    }
+    let mean = events[0]["mean_gain_pct"].as_f64().unwrap();
+    assert!(
+        mean < 1.0,
+        "mean paired gain {mean}% must stay under the 1% bar"
+    );
+    assert_eq!(events[0]["passed"].as_bool(), Some(false));
+
+    // Arm C: the gate is not simply refusing everything. A really shorter schedule (320 true
+    // cycles) clears it under the same noise.
+    let (repo, out) = run_noisy_toy_arm(&root.join("real"), "real", &gate);
+    assert_run_ok(&out);
+    let status = read_status_json(&repo);
+    let improved = status["incumbent_score"].as_f64().unwrap();
+    assert!(
+        (improved - 320.0).abs() < 32.0,
+        "expected about 320, got {improved}"
+    );
+    let (events, _) = read_history(&repo);
+    assert_eq!(events.len(), 1);
+    assert!(events[0]["mean_gain_pct"].as_f64().unwrap() > 20.0);
+    assert_eq!(events[0]["passed"].as_bool(), Some(true));
+    assert!(
+        fs::read_to_string(repo.join("schedule.py"))
+            .unwrap()
+            .contains("('MUL', 0, 0, 51)")
+    );
+
+    drop(remove_tree_force(&root));
+}
