@@ -12,12 +12,12 @@ use crate::{
     agent::resolve_nanocode_binary,
     cost::NanoUsd,
     error::{Error, Result},
-    eval::{EvalMeter, evaluate_clean, run_worker_eval, run_worker_eval_via_ipc},
+    eval::{EvalMeter, current_unix_ms, evaluate_clean, run_worker_eval, run_worker_eval_via_ipc},
     plan::{Direction, Plan, SwarmMode, TargetChoice, format_score},
     referee::{DEFAULT_REFEREE_THINKING, DEFAULT_REFEREE_WALL_INTERVAL_SECS},
     runner::{
-        LegBudget, PairedGate, RunOptions, RunState, SwarmRules, default_base_threshold,
-        load_or_init_state, run_research_loop, unit_pad,
+        LegBudget, PairedGate, RunOptions, RunState, SwarmRules, append_history_line,
+        default_base_threshold, load_or_init_state, run_research_loop, unit_pad,
     },
     settings::ForkSettings,
     setup::{SetupOptions, initialize_research_plan, load_plan},
@@ -839,7 +839,20 @@ fn resolve_fork_settings(
         .fork_settings
         .clone()
         .or_else(|| (!state.completed_legs.is_empty()).then(ForkSettings::default));
+    // `--eval-budget` is a property of the experiment, not a rule of the method: given alone, it
+    // changes the budget and keeps every recorded rule.
+    let only_eval_budget = explicit.eval_budget.is_some()
+        && ForkSettings {
+            eval_budget: None,
+            ..explicit.clone()
+        }
+        .is_upstream();
+    let before = recorded.clone();
     let settings = match recorded {
+        Some(prev) if only_eval_budget && !change_rules => ForkSettings {
+            eval_budget: explicit.eval_budget,
+            ..prev
+        },
         Some(prev) if explicit.is_upstream() && !change_rules => {
             if !prev.is_upstream() {
                 writeln!(
@@ -869,6 +882,21 @@ fn resolve_fork_settings(
             given
         }
     };
+    if let Some(prev) = before
+        && prev != settings
+    {
+        // Leave a trace in the ledger, so legs can be matched to the rules they ran under.
+        append_history_line(
+            state_dir,
+            &json!({
+                "event": "rules_changed",
+                "unix_ms": current_unix_ms(),
+                "after_leg": state.completed_legs.iter().map(|rec| rec.leg).max().unwrap_or(0),
+                "from": prev,
+                "to": settings,
+            }),
+        )?;
+    }
     let to_record = (!settings.is_upstream()).then(|| settings.clone());
     if state.fork_settings != to_record {
         state.fork_settings = to_record;

@@ -59,6 +59,9 @@ pub struct ArchiveRecord {
     /// `verdict` only: `true` when the paired gate or the verifier refused the candidate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gate_rejected: Option<bool>,
+    /// `verdict` only: `true` when `--rules-cmd` refused the candidate.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules_rejected: Option<bool>,
     /// Second parent of the merge leg that produced this candidate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_parent: Option<String>,
@@ -144,6 +147,7 @@ pub(crate) fn record_candidate(
             error,
             promoted: None,
             gate_rejected: None,
+            rules_rejected: None,
             merge_parent: sink.merge_parent.clone(),
         },
     );
@@ -155,8 +159,7 @@ pub(crate) fn record_verdict(
     write_lock: &Mutex<()>,
     hash: u64,
     score: f64,
-    promoted: bool,
-    gate_rejected: bool,
+    (promoted, gate_rejected, rules_rejected): (bool, bool, bool),
 ) {
     let _guard = write_lock
         .lock()
@@ -174,6 +177,7 @@ pub(crate) fn record_verdict(
             error: None,
             promoted: Some(promoted),
             gate_rejected: Some(gate_rejected),
+            rules_rejected: rules_rejected.then_some(true),
             merge_parent: sink.merge_parent.clone(),
         },
     );
@@ -234,7 +238,9 @@ pub(crate) struct MergeParent {
 }
 
 /// Picks the best-scoring archived candidate that is valid, is not the seed itself and was built
-/// on a different mechanism than the seed. `None` when the archive holds no such candidate.
+/// on a different mechanism than the seed. A candidate the rules command refused is never handed
+/// on, and neither is a former incumbent (an ancestor of the seed, so nothing new to merge).
+/// `None` when the archive holds no such candidate.
 pub(crate) fn pick_merge_parent(
     records: &[ArchiveRecord],
     state_dir: &Path,
@@ -242,12 +248,21 @@ pub(crate) fn pick_merge_parent(
     seed_hash: &str,
 ) -> Option<MergeParent> {
     let seed_mechanism = mechanism_of(records, seed_hash);
+    let excluded: std::collections::HashSet<&str> = records
+        .iter()
+        .filter(|rec| {
+            rec.event == "verdict"
+                && (rec.rules_rejected == Some(true) || rec.promoted == Some(true))
+        })
+        .map(|rec| rec.hash.as_str())
+        .collect();
     let mut best: Option<MergeParent> = None;
     for rec in records {
         let Some(score) = rec.score else {
             continue;
         };
-        if rec.event != "candidate" || rec.hash == seed_hash {
+        if rec.event != "candidate" || rec.hash == seed_hash || excluded.contains(rec.hash.as_str())
+        {
             continue;
         }
         let mechanism = mechanism_of(records, &rec.hash);
@@ -302,7 +317,7 @@ pub(crate) fn build_digest(records: &[ArchiveRecord], direction: Direction, unit
             if rec.promoted == Some(true) {
                 entry.promoted += 1;
             }
-            if rec.gate_rejected == Some(true) {
+            if rec.gate_rejected == Some(true) || rec.rules_rejected == Some(true) {
                 entry.rejected += 1;
             }
         }

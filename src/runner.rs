@@ -188,6 +188,10 @@ pub struct RunState {
     /// reuses them, and refuses different ones unless `--change-rules` is given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork_settings: Option<ForkSettings>,
+    /// Paired-gate refusals as `[candidate, incumbent]` fingerprints. A candidate that was
+    /// refused against an incumbent is not read against that same incumbent again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub refused_pairs: Vec<[String; 2]>,
 }
 
 impl RunState {
@@ -201,6 +205,24 @@ impl RunState {
             completed_legs: Vec::new(),
             evals_used: 0,
             fork_settings: None,
+            refused_pairs: Vec::new(),
+        }
+    }
+
+    fn was_refused(&self, candidate_hash: u64, parent_hash: u64) -> bool {
+        let pair = [
+            archive::format_hash(candidate_hash),
+            archive::format_hash(parent_hash),
+        ];
+        self.refused_pairs.contains(&pair)
+    }
+
+    fn remember_refusal(&mut self, candidate_hash: u64, parent_hash: u64) {
+        if !self.was_refused(candidate_hash, parent_hash) {
+            self.refused_pairs.push([
+                archive::format_hash(candidate_hash),
+                archive::format_hash(parent_hash),
+            ]);
         }
     }
 }
@@ -345,6 +367,7 @@ pub(crate) fn run_research_loop(
 
     let worker_count = usize::try_from(opts.workers).unwrap_or(1);
     ensure_islands_initialized(opts, plan, state, worker_count, err_out)?;
+    check_rules_cmd_on_current_best(opts, plan)?;
 
     let global_best_hash = hash_keep_files(&opts.state_dir.join("best"), &plan.keep).unwrap_or(0);
     let already_done = u32::try_from(state.completed_legs.len()).unwrap_or(0);
@@ -472,6 +495,32 @@ fn validate_kit_option(opts: &RunOptions<'_>, plan: &Plan) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// A `--rules-cmd` that fails on the current best would refuse every candidate, and a mistyped
+/// command looks exactly like a violation. So the command must pass on the current best before
+/// any leg starts.
+fn check_rules_cmd_on_current_best(opts: &RunOptions<'_>, plan: &Plan) -> Result<()> {
+    let Some(rules_cmd) = opts.rules_cmd else {
+        return Ok(());
+    };
+    let scratch = opts.state_dir.join("scratch").join("rules-check-start");
+    let result = check_rules_clean(
+        &opts.state_dir.join("base"),
+        &opts.state_dir.join("best"),
+        &plan.keep,
+        rules_cmd,
+        &scratch,
+        plan.eval_timeout_secs,
+    );
+    drop(remove_tree_force(&scratch));
+    result.map_err(|detail| {
+        Error::Usage(format!(
+            "--rules-cmd fails on the current best, so it would refuse every candidate \
+             ({}). Fix the command, or the submission it starts from, and run again.",
+            tail_chars(&detail, 300)
+        ))
+    })
 }
 
 fn ensure_islands_initialized(
@@ -828,6 +877,36 @@ fn take_leg_evals(opts: &RunOptions<'_>, assignment: &LegAssignment, count: u64)
     }
 }
 
+/// `--archive`: records the decision on a mid-leg promotion attempt, which the leg-end verdict
+/// would otherwise be the only trace of. `(promoted, gate_rejected, rules_rejected)`.
+fn archive_inflight_verdict(
+    opts: &RunOptions<'_>,
+    plan: &Plan,
+    log_lock: &Arc<Mutex<()>>,
+    cand: &InflightCandidate,
+    score: f64,
+    outcome: (bool, bool, bool),
+) {
+    if !opts.swarm.archive {
+        return;
+    }
+    let Ok(hash) = hash_keep_files(&cand.stage_dir, &plan.keep) else {
+        return;
+    };
+    archive::record_verdict(
+        &ArchiveSink {
+            state_dir: opts.state_dir.to_path_buf(),
+            leg: cand.inflight_leg,
+            island: u32::try_from(cand.owner_slot + 1).unwrap_or(u32::MAX),
+            merge_parent: None,
+        },
+        log_lock,
+        hash,
+        score,
+        outcome,
+    );
+}
+
 struct InflightCandidate {
     inflight_leg: u32,
     owner_slot: usize,
@@ -926,8 +1005,8 @@ fn verify_and_promote_inflight_candidates(
                 plan.direction
                     .is_better(verified.score, guard.state.incumbent_score)
             };
-            if !still_better
-                || !run_rules_check(
+            let rules_ok = still_better
+                && run_rules_check(
                     opts,
                     plan,
                     rules_cmd,
@@ -938,8 +1017,18 @@ fn verify_and_promote_inflight_candidates(
                     ),
                     (&cand.stage_dir, verified.score),
                     log_lock,
-                )
-            {
+                );
+            if !rules_ok {
+                if still_better {
+                    archive_inflight_verdict(
+                        opts,
+                        plan,
+                        log_lock,
+                        &cand,
+                        verified.score,
+                        (false, false, true),
+                    );
+                }
                 drop(remove_tree_force(&cand.stage_dir));
                 continue;
             }
@@ -963,12 +1052,13 @@ fn verify_and_promote_inflight_candidates(
                     .direction
                     .is_better(verified.score, guard.state.incumbent_score)
                     && cand_hash != guard.global_best_hash
+                    && !guard.state.was_refused(cand_hash, guard.global_best_hash)
                     && snapshot_keep_files(&opts.state_dir.join("best"), &parent_stage, plan)
                         .is_ok())
                 .then_some((guard.global_best_hash, guard.state.incumbent_score))
             };
             let gate_evals = 2 * u64::from(gate.reads);
-            let (passed, verifier_cost) = match snapshot {
+            let decision = match snapshot {
                 Some((_, parent_score)) if opts.eval_meter.take_free(gate_evals) => {
                     run_paired_gate(
                         opts,
@@ -988,21 +1078,37 @@ fn verify_and_promote_inflight_candidates(
                         log_lock,
                     )
                 }
-                _ => (false, NanoUsd::ZERO),
+                _ => GateDecision::NOT_RUN,
             };
+            let (passed, verifier_cost) = (decision.passed, decision.verifier_cost);
             drop(remove_tree_force(&parent_stage));
-            if !verifier_cost.is_zero() {
-                // The verifier ran on behalf of the leg that asked for this early promotion.
+            if !verifier_cost.is_zero() || (!passed && decision.conclusive) {
                 let mut guard = lock
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
+                // The verifier ran on behalf of the leg that asked for this early promotion.
                 guard.state.total_spent_usd =
                     guard.state.total_spent_usd.saturating_add(verifier_cost);
                 if let Some(isl) = guard.state.islands.get_mut(requester_slot) {
                     isl.spent_usd = isl.spent_usd.saturating_add(verifier_cost);
                 }
+                if let (false, true, Some((parent_hash, _))) =
+                    (passed, decision.conclusive, snapshot)
+                {
+                    guard.state.remember_refusal(cand_hash, parent_hash);
+                }
             }
             if !passed {
+                if decision.conclusive {
+                    archive_inflight_verdict(
+                        opts,
+                        plan,
+                        log_lock,
+                        &cand,
+                        verified.score,
+                        (false, true, false),
+                    );
+                }
                 drop(remove_tree_force(&cand.stage_dir));
                 continue;
             }
@@ -1041,6 +1147,16 @@ fn verify_and_promote_inflight_candidates(
                 }
                 promoted_score = Some(verified.score);
             }
+        }
+        if promoted_score.is_some() {
+            archive_inflight_verdict(
+                opts,
+                plan,
+                log_lock,
+                &cand,
+                verified.score,
+                (true, false, false),
+            );
         }
         drop(remove_tree_force(&cand.stage_dir));
 
@@ -1480,6 +1596,22 @@ fn complete_assigned_leg(
             let Some(parent) = pending else {
                 break;
             };
+            if guard.state.was_refused(*winner_hash, parent.hash) {
+                gate_verdicts.push(GateVerdict {
+                    parent_hash: parent.hash,
+                    passed: false,
+                });
+                let _lguard = log_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut stderr = std::io::stderr();
+                drop(writeln!(
+                    stderr,
+                    "nanoflush: paired gate · leg {:02} vs {} best · this candidate was already refused against this incumbent -> REJECT (no reads)",
+                    assignment.leg_number, parent.kind,
+                ));
+                continue;
+            }
             let parent_stage = opts.state_dir.join("scratch").join(format!(
                 "paired-parent-{:04}-{}",
                 assignment.leg_number,
@@ -1488,37 +1620,39 @@ fn complete_assigned_leg(
             let snapshot_ok = snapshot_keep_files(&parent.dir, &parent_stage, plan).is_ok();
             drop(guard);
             let gate_evals = 2 * u64::from(gate.reads);
-            let (passed, verifier_cost) =
-                if snapshot_ok && take_leg_evals(opts, assignment, gate_evals) {
-                    run_paired_gate(
-                        opts,
-                        plan,
-                        gate,
-                        &GateSubject {
-                            leg: assignment.leg_number,
-                            island: u32::try_from(assignment.island_idx + 1).unwrap_or(u32::MAX),
-                            stage: "leg_end",
-                            parent: parent.kind,
-                            parent_recorded_score: parent.recorded_score,
-                            candidate_screen_score: *score,
-                            prepaid_evals: gate_evals,
-                        },
-                        &parent_stage,
-                        winner_dir,
-                        log_lock,
-                    )
-                } else {
-                    (false, NanoUsd::ZERO)
-                };
-            verifier_spent = verifier_spent.saturating_add(verifier_cost);
+            let decision = if snapshot_ok && take_leg_evals(opts, assignment, gate_evals) {
+                run_paired_gate(
+                    opts,
+                    plan,
+                    gate,
+                    &GateSubject {
+                        leg: assignment.leg_number,
+                        island: u32::try_from(assignment.island_idx + 1).unwrap_or(u32::MAX),
+                        stage: "leg_end",
+                        parent: parent.kind,
+                        parent_recorded_score: parent.recorded_score,
+                        candidate_screen_score: *score,
+                        prepaid_evals: gate_evals,
+                    },
+                    &parent_stage,
+                    winner_dir,
+                    log_lock,
+                )
+            } else {
+                GateDecision::NOT_RUN
+            };
+            verifier_spent = verifier_spent.saturating_add(decision.verifier_cost);
             drop(remove_tree_force(&parent_stage));
             gate_verdicts.push(GateVerdict {
                 parent_hash: parent.hash,
-                passed,
+                passed: decision.passed,
             });
             guard = lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !decision.passed && decision.conclusive {
+                guard.state.remember_refusal(*winner_hash, parent.hash);
+            }
         }
     }
     let gate_on = opts.paired_gate.is_some();
@@ -1711,8 +1845,11 @@ fn complete_assigned_leg(
             log_lock,
             hash,
             score,
-            record.improved_island || record.improved_incumbent,
-            record.gate_rejected || record.rules_rejected,
+            (
+                record.improved_island || record.improved_incumbent,
+                record.gate_rejected,
+                record.rules_rejected,
+            ),
         );
     }
 
@@ -1728,6 +1865,23 @@ const MAX_GATE_ROUNDS_PER_LEG: usize = 6;
 struct GateVerdict {
     parent_hash: u64,
     passed: bool,
+}
+
+/// What one run of the paired gate (and verifier) decided.
+#[derive(Clone, Copy)]
+struct GateDecision {
+    passed: bool,
+    verifier_cost: NanoUsd,
+    conclusive: bool,
+}
+
+impl GateDecision {
+    /// The gate could not run at all (no snapshot, or no evaluations left to pay for it).
+    const NOT_RUN: Self = Self {
+        passed: false,
+        verifier_cost: NanoUsd::ZERO,
+        conclusive: false,
+    };
 }
 
 struct GateParent {
@@ -1821,7 +1975,7 @@ fn run_paired_gate(
     parent_dir: &Path,
     candidate_dir: &Path,
     log_lock: &Arc<Mutex<()>>,
-) -> (bool, NanoUsd) {
+) -> GateDecision {
     let scratch = opts.state_dir.join("scratch").join(format!(
         "paired-gate-{:04}-{}-{}",
         subject.leg, subject.stage, subject.parent
@@ -1908,7 +2062,17 @@ fn run_paired_gate(
         gate.reads,
         if passed { "PROMOTE" } else { "REJECT" },
     ));
-    (passed, verifier_cost)
+    GateDecision {
+        passed,
+        verifier_cost,
+        // A refusal is worth remembering only when it is a judgement on the candidate: all reads
+        // came back, and the verifier (if asked) answered rather than failed.
+        conclusive: event.mean_gain_pct.is_some()
+            && event
+                .verifier
+                .as_ref()
+                .is_none_or(|verdict| verdict.error.is_none()),
+    }
 }
 
 /// Runs `--rules-cmd` on one candidate in a fresh tree, appends the result to `history.jsonl`,
@@ -1963,7 +2127,7 @@ fn append_history_record(state_dir: &Path, record: &LegRecord) -> Result<()> {
     append_history_line(state_dir, record)
 }
 
-fn append_history_line<T: Serialize>(state_dir: &Path, record: &T) -> Result<()> {
+pub(crate) fn append_history_line<T: Serialize>(state_dir: &Path, record: &T) -> Result<()> {
     let history_path = state_dir.join("history.jsonl");
     let mut line = serde_json::to_vec(record).map_err(|err| Error::json("encode history", err))?;
     line.push(b'\n');
@@ -2433,7 +2597,12 @@ fn harvest_leg_candidates(
         .join(format!("host-verify-{leg_number:04}"));
     let mut sources = Vec::new();
     let checkpoint_dir = eval_checkpoint_dir.join("best_candidate");
-    if checkpoint_dir.is_dir() {
+    // Under an evaluation budget, a checkpoint that is just the unchanged seed is not a
+    // candidate: re-reading it would spend a verification read for nothing.
+    let checkpoint_is_seed = !include_work_dir
+        && seed_hash.is_some()
+        && hash_keep_files(&checkpoint_dir, &plan.keep).ok() == seed_hash;
+    if checkpoint_dir.is_dir() && !checkpoint_is_seed {
         sources.push(checkpoint_dir);
     }
     let work_dir = leg_root.join("work");
@@ -2554,7 +2723,8 @@ fn build_budget_prompt_block(budget: LegBudget) -> String {
         (None, None) => return String::new(),
     };
     let eval_note = if budget.evals.is_some() {
-        " Every `nanoclimb-eval` call counts, valid or not, so decide what each one is for."
+        " Every `nanoclimb-eval` call counts, valid or not, so decide what each one is for. Your \
+         starting score is already verified: do not spend an evaluation re-measuring it."
     } else {
         ""
     };

@@ -2534,7 +2534,7 @@ fn read_history(repo: &Path) -> (Vec<Value>, Vec<Value>) {
         .collect();
     lines
         .into_iter()
-        .filter(|line| line["event"].as_str() != Some("rules_check"))
+        .filter(|line| line.get("event").is_none() || line["event"] == "paired_gate")
         .partition(|line| line["event"].as_str() == Some("paired_gate"))
 }
 
@@ -3043,7 +3043,8 @@ fn fixed_leg_budgets_end_legs_on_evals_or_minutes_and_resume_early_wrap_ups() {
         prompt.strip_prefix(default_prompt.as_str()),
         Some(
             "\n\nBudget: this session ends after 3 evaluations. Every `nanoclimb-eval` call \
-             counts, valid or not, so decide what each one is for."
+             counts, valid or not, so decide what each one is for. Your starting score is \
+             already verified: do not spend an evaluation re-measuring it."
         ),
         "the budget prompt is the default prompt plus one paragraph"
     );
@@ -3567,11 +3568,12 @@ fn merge_every_gives_a_leg_a_second_parent_from_a_different_mechanism() {
     assert_eq!(merged["merge_parent"], hash_of(940.0));
     assert!(String::from_utf8_lossy(&out.stderr).contains("leg 02 is a merge leg"));
 
-    // Leg 4: the seed is now the merged candidate, so both originals qualify; the better wins.
-    assert_eq!(legs[3]["merge_parent"], hash_of(900.0));
+    // Leg 4: the seed is now the merged candidate. The 900 candidate scores better than the 940
+    // one, but it is a former incumbent (an ancestor of the seed), so it is not handed on.
+    assert_eq!(legs[3]["merge_parent"], hash_of(940.0));
     assert_eq!(
         legs[3]["merge_parent_mechanism"].as_str(),
-        Some("unrolling")
+        Some("lookup table")
     );
     assert_eq!(
         read_status_json(&repo)["incumbent_score"].as_f64(),
@@ -3857,9 +3859,51 @@ fn rules_cmd_must_exit_zero_before_a_candidate_is_promoted() {
         .find(|rec| rec["event"] == "verdict")
         .unwrap();
     assert_eq!(verdict["promoted"].as_bool(), Some(false));
-    assert_eq!(verdict["gate_rejected"].as_bool(), Some(true));
+    assert_eq!(verdict["gate_rejected"].as_bool(), Some(false));
+    assert_eq!(verdict["rules_rejected"].as_bool(), Some(true));
     // The rules command is not an evaluation: 2 worker reads, 2 verification reads, 4 gate reads.
     assert_eq!(read_status_json(&repo)["evals_used"].as_u64(), Some(8));
+
+    // A command that fails on the current best (here: a typo) stops the run before any leg.
+    let (repo, dump, out) = run_swarm_arm(
+        &root.join("broken-cmd"),
+        RULES_SCRIPT,
+        "keep",
+        &["--legs", "1", "--rules-cmd", "no-such-linter solver.py"],
+    );
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("--rules-cmd fails on the current best"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!dump.join("legs").exists(), "no worker was started");
+    assert!(!repo.join(".nanoflush/history.jsonl").exists());
+
+    // A rules-refused candidate is never handed to a merge leg as second parent, even when it
+    // is the best-scoring candidate of another mechanism.
+    let (repo, _, out) = run_swarm_arm(
+        &root.join("no-refused-parent"),
+        r#"[[{"cycles": 990, "mech": "clean"}, {"cycles": 900, "mech": "banned trick", "note": "BANNED_IMPORT"}], []]"#,
+        "keep",
+        &[
+            "--legs",
+            "2",
+            "--rules-cmd",
+            RULES_CMD,
+            "--archive",
+            "--merge-every",
+            "2",
+        ],
+    );
+    assert_run_ok(&out);
+    let (_, legs) = read_history(&repo);
+    assert_eq!(legs[0]["rules_rejected"].as_bool(), Some(true));
+    assert_eq!(
+        legs[1]["merge_parent_mechanism"].as_str(),
+        Some("clean"),
+        "the refused 900 candidate scores better than the clean 990 one, but must not be picked"
+    );
 
     let (_, _, out) = run_swarm_arm(
         &root.join("bad"),
@@ -4138,6 +4182,32 @@ fn fork_rules_are_recorded_reused_on_resume_and_cannot_be_changed_by_accident() 
         read_status_json(&repo)["incumbent_score"].as_f64(),
         Some(700.0)
     );
+    // The switch leaves a line in the ledger, placed after the legs run under the old rules.
+    let changes = |repo: &Path| -> Vec<Value> {
+        read_json_lines(&repo.join(".nanoflush/history.jsonl"))
+            .into_iter()
+            .filter(|line| line["event"] == "rules_changed")
+            .collect()
+    };
+    let logged = changes(&repo);
+    assert_eq!(logged.len(), 1);
+    assert_eq!(logged[0]["after_leg"].as_u64(), Some(2));
+    assert_eq!(logged[0]["from"], recorded);
+    assert_eq!(
+        logged[0]["to"],
+        serde_json::json!({"paired_reads": 3, "no_hint": true})
+    );
+
+    // --eval-budget is a property of the experiment, not a rule: given alone it is accepted
+    // without --change-rules, keeps every recorded rule, and is logged as well.
+    let out = resume_swarm_arm(&arm, PERSIST_SCRIPT, &["--eval-budget", "500"]);
+    assert_run_ok(&out);
+    assert_eq!(
+        state_of(&repo)["fork_settings"],
+        serde_json::json!({"paired_reads": 3, "no_hint": true, "eval_budget": 500})
+    );
+    assert_eq!(read_history(&repo).1.len(), 4);
+    assert_eq!(changes(&repo).len(), 2);
 
     // A run started as upstream records nothing, resumes as upstream, and refuses rule flags.
     let arm = root.join("upstream");
@@ -4181,5 +4251,79 @@ fn fork_rules_are_recorded_reused_on_resume_and_cannot_be_changed_by_accident() 
     assert!(read_history(&repo).0.is_empty());
     assert_eq!(read_history(&repo).1.len(), 2);
 
+    drop(remove_tree_force(&root));
+}
+
+#[test]
+fn a_candidate_refused_by_the_gate_is_not_read_against_the_same_incumbent_again() {
+    let root = make_temp_dir("gate-memory");
+    // Both legs hand in the very same file; the 50% bar refuses it the first time.
+    let (repo, _, out) = run_swarm_arm(
+        &root.join("refused-twice"),
+        r#"[[{"cycles": 900}], [{"cycles": 900}]]"#,
+        "keep",
+        &["--legs", "2", "--paired-reads", "2", "--promote-bar", "50"],
+    );
+    assert_run_ok(&out);
+    let (gates, legs) = read_history(&repo);
+    assert_eq!(
+        gates.len(),
+        1,
+        "leg 2 must not spend paired reads on a known refusal"
+    );
+    assert_eq!(gates[0]["leg"].as_u64(), Some(1));
+    for leg in &legs {
+        assert_eq!(leg["gate_rejected"].as_bool(), Some(true));
+        assert_eq!(leg["improved_incumbent"].as_bool(), Some(false));
+    }
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .contains("already refused against this incumbent -> REJECT (no reads)")
+    );
+    let state = read_json_file(&repo.join(".nanoflush/state.json"));
+    assert_eq!(state["refused_pairs"].as_array().unwrap().len(), 1);
+    // Leg 1: 1 worker read, 1 verification, 4 gate reads. Leg 2: 1 worker read, 1 verification.
+    assert_eq!(read_status_json(&repo)["evals_used"].as_u64(), Some(8));
+    assert_eq!(
+        read_status_json(&repo)["incumbent_score"].as_f64(),
+        Some(1000.0)
+    );
+
+    // Without the gate nothing is remembered.
+    let (repo, _, out) = run_swarm_arm(
+        &root.join("no-gate"),
+        r#"[[{"cycles": 900}]]"#,
+        "keep",
+        &["--legs", "1"],
+    );
+    assert_run_ok(&out);
+    assert!(
+        read_json_file(&repo.join(".nanoflush/state.json"))
+            .get("refused_pairs")
+            .is_none()
+    );
+
+    drop(remove_tree_force(&root));
+}
+
+#[test]
+fn a_budget_leg_that_only_re_read_its_seed_spends_no_verification_read() {
+    let root = make_temp_dir("seed-reread");
+    // The worker spends its one evaluation on the unchanged starting file.
+    let (repo, _, out) = run_swarm_arm(
+        &root.join("arm"),
+        r#"[[{"cycles": 1000, "untouched": true}]]"#,
+        "keep",
+        &["--legs", "1", "--evals-per-leg", "1"],
+    );
+    assert_run_ok(&out);
+    let (_, legs) = read_history(&repo);
+    assert_eq!(legs[0]["worker_evals"].as_u64(), Some(1));
+    assert_eq!(legs[0]["improved_incumbent"].as_bool(), Some(false));
+    assert_eq!(
+        read_status_json(&repo)["evals_used"].as_u64(),
+        Some(1),
+        "the seed is already verified; the host must not read it again"
+    );
     drop(remove_tree_force(&root));
 }

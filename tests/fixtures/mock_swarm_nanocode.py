@@ -78,10 +78,11 @@ for step in steps:
         cycles = min(cycles_in("solver.py"), cycles_in("kit/merge_parent/solver.py")) - step["merge_minus"]
     else:
         cycles = step["cycles"]
-    open("solver.py", "w").write(
-        f"# {step.get('note', 'candidate')}\n"
-        f"def answer():\n    return {step.get('answer', 42)}\n\ndef cycles():\n    return {cycles}\n"
-    )
+    if not step.get("untouched"):
+        open("solver.py", "w").write(
+            f"# {step.get('note', 'candidate')}\n"
+            f"def answer():\n    return {step.get('answer', 42)}\n\ndef cycles():\n    return {cycles}\n"
+        )
     cmd = ["nanoclimb-eval"]
     if step.get("mech") is not None:
         cmd += ["--mechanism", step["mech"]]
