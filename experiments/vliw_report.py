@@ -208,7 +208,7 @@ def draw(out, rows, summary, series):
     for ax in (left, right):
         ticks = [n for n in [500,1000,2000,5000,10000,20000,50000,100000, START] if n >= min_score*.70]
         ax.set_yticks(ticks)
-        ax.set_ylim(START*1.23, max(1,min_score*.73))
+        ax.set_ylim(max(1,min_score*.73), START*1.23)
         ax.axhline(START, color="#9caab0", ls="--", lw=.9)
     left.set_ylabel("Cycles   /   lower is better", labelpad=8)
     left.set_xlim(0, max(p["usd"] for p in series if p["tier"] == tier)*1.035)

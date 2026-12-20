@@ -70,7 +70,7 @@ def draw_matched(out, steps, rows):
     ax.set_yscale("log")
     low = min(r["median"] for r in series)
     ax.set_yticks([v for v in (2000, 5000, 10000, 20000, 50000, 100000, START) if v >= low*.65])
-    ax.set_ylim(START*1.2, low*.68)
+    ax.set_ylim(low*.68, START*1.2)
     ax.yaxis.set_minor_locator(NullLocator())
     ax.yaxis.set_major_formatter(FuncFormatter(lambda x,_: f"{x:,.0f}"))
     ax.set_xlim(0, end*1.04)
@@ -108,7 +108,7 @@ def draw_matched(out, steps, rows):
               loc="upper left", bbox_to_anchor=(-.03,-.16), frameon=False, ncol=3, fontsize=9)
     bar.legend(handles=[Patch(color=c,label=l) for l,c in roles], loc="upper left",
                bbox_to_anchor=(-.18,-.16), frameon=False, ncol=3, fontsize=9)
-    fig.text(.065,.045,"Lower cycles are better. Scores change after completed sessions. Usage bars include all three sessions, even beyond the shared endpoint.",
+    fig.text(.065,.045,"Fewer cycles are better. Each downward step marks an improvement after a session. Usage bars include all three sessions, even beyond the shared endpoint.",
              color="#486272", fontsize=9)
     fig.savefig(out / "matched.png")
     plt.close(fig)

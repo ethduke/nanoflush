@@ -557,8 +557,6 @@ def cmd_plot(cfg: Config, _args: argparse.Namespace) -> None:
                           for tier in {r["tier"] for r in rows}}))
     ax.xaxis.set_major_formatter(FuncFormatter(lambda value, _pos: f"${value:.3g}"))
     ax.xaxis.set_minor_formatter(NullFormatter())
-    if cfg.direction == "min":
-        ax.invert_yaxis()
     better = "lower" if cfg.direction == "min" else "higher"
     ax.set_xlabel("Runner-estimated model spend per run (USD, log scale)", color=MUTED)
     ax.set_ylabel(f"Median final {cfg.unit} ({better} is better)", color=MUTED)

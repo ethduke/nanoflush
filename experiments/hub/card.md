@@ -42,9 +42,10 @@ Each session count has its own independent trials.
 
 ![Score discovery and final scores by model use](./comparison.png)
 
-## Why do the lines go up?
+## How to read the charts
 
-Higher on the chart means fewer simulated cycles and a faster kernel.
+Lower points mean fewer simulated cycles and a faster kernel. Each
+downward step on the left shows an improvement in the median best score.
 The right panel connects medians from **separate groups of trials**.
 NanoClimb led the one-session group on frozen grading. Its higher cycle
 count in the three-session group does not mean it lost progress.
@@ -81,7 +82,7 @@ Download the v0.1 results with the consistency analysis. The underlying
 trial measurements are unchanged from the original `v0.1` release.
 
 ```sh
-hf download ethduke/nanoflush-vliw --repo-type dataset --revision v0.1.2 --local-dir nanoflush-vliw
+hf download ethduke/nanoflush-vliw --repo-type dataset --revision v0.1.3 --local-dir nanoflush-vliw
 cd nanoflush-vliw
 python3 -B verify.py
 ```

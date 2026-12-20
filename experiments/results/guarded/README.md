@@ -23,9 +23,10 @@ Scores are median cycles, lower is better. Each trial started fresh at
 
 ![Best logged worker scores and rechecked final scores against API-equivalent model usage](comparison.png)
 
-## Why do the lines go up?
+## How to read the charts
 
-Higher on the chart means fewer simulated cycles and a faster kernel.
+Lower points mean fewer simulated cycles and a faster kernel. Each
+downward step on the left shows an improvement in the median best score.
 The right panel connects medians from **separate groups of trials**.
 NanoClimb led the one-session group on frozen grading. Its higher cycle
 count in the three-session group does not mean it lost progress.
