@@ -532,7 +532,7 @@ pub(crate) fn run_worker_eval(
         .map_err(|err| Error::json("parse worker eval spec", err))?;
     let base_dir = leg_root.join("base");
     let work_dir = leg_root.join("work");
-    let (stdout_txt, stderr_txt) = execute_worker_eval_against_dirs(
+    let (stdout_txt, stderr_txt, _) = execute_worker_eval_against_dirs(
         &base_dir,
         &work_dir,
         leg_root,
@@ -557,7 +557,7 @@ fn execute_worker_eval_against_dirs(
     candidate_override: Option<&Path>,
     pool_logger: Option<&PoolEvalLogger>,
     mechanism: Option<&str>,
-) -> Result<(String, String)> {
+) -> Result<(String, String, f64)> {
     let scratch_dir = checkpoint_root.join("verify_tmp");
     let staged_override = if let Some(raw_cand) = candidate_override {
         Some(stage_candidate_override(
@@ -644,7 +644,7 @@ fn execute_worker_eval_against_dirs(
         format_score(outcome.score),
         outcome.duration_ms
     );
-    Ok((stdout_txt, stderr_txt))
+    Ok((stdout_txt, stderr_txt, outcome.score))
 }
 
 pub(crate) const EVAL_STOP_NONE: u8 = 0;
@@ -751,6 +751,7 @@ impl EvalMeter {
 /// leg's eval server, which admits or refuses each request, and the runner, which ends the leg
 /// once `stop_code` is set.
 pub(crate) struct LegEvalControl {
+    search: Option<Mutex<crate::rc2::Search>>,
     per_leg_cap: Option<u64>,
     meter: Arc<EvalMeter>,
     started: AtomicU64,
@@ -759,9 +760,14 @@ pub(crate) struct LegEvalControl {
 }
 
 impl LegEvalControl {
-    pub(crate) const fn new(per_leg_cap: Option<u64>, meter: Arc<EvalMeter>) -> Self {
+    pub(crate) fn new(
+        per_leg_cap: Option<u64>,
+        meter: Arc<EvalMeter>,
+        search: Option<crate::rc2::Search>,
+    ) -> Self {
         Self {
             per_leg_cap,
+            search: search.map(Mutex::new),
             meter,
             started: AtomicU64::new(0),
             finished: AtomicU64::new(0),
@@ -887,6 +893,9 @@ impl WorkerEvalServer {
             set_readonly_file(&shim_path);
         }
 
+        if control.search.is_some() {
+            install_python_alias(&bin_dir)?;
+        }
         let stopped = Arc::new(AtomicBool::new(false));
         let stopped_flag = Arc::clone(&stopped);
         let work_dir = leg_root.join("work");
@@ -916,28 +925,76 @@ impl WorkerEvalServer {
                             continue;
                         }
                         dispatched = true;
-                        let base_c = base_dir.clone();
-                        let work_c = work_dir.clone();
-                        let ipc_c = ipc_loop_dir.clone();
-                        let host_c = host_leg_dir.clone();
-                        let spec_c = Arc::clone(&spec_arc);
-                        let pl_c = pool_logger.clone();
-                        let admitted = control.admit();
-                        let control_c = Arc::clone(&control);
-                        thread::spawn(move || match admitted {
-                            Ok(()) => {
-                                handle_ipc_eval_request(
-                                    &claim_path,
-                                    &base_c,
-                                    &work_c,
-                                    &ipc_c,
-                                    &host_c,
-                                    &spec_c,
-                                    pl_c.as_ref(),
-                                );
-                                control_c.finish();
+                        let Ok(bytes) = fs::read(&claim_path) else {
+                            continue;
+                        };
+                        drop(fs::remove_file(&claim_path));
+                        let Ok(request) = serde_json::from_slice::<IpcEvalRequest>(&bytes) else {
+                            continue;
+                        };
+                        let response_path =
+                            ipc_loop_dir.join(format!("resp-{}.json", request.req_id));
+                        let candidate = request
+                            .staged_rel
+                            .as_deref()
+                            .map(|rel| resolve_safe_staged_rel(&ipc_loop_dir, rel))
+                            .transpose();
+                        // RC2 checks and evaluates the very same host snapshot. Serialize
+                        // admission so two simultaneous requests cannot both pay for it.
+                        let mut snapshot = None;
+                        let prepared = candidate.and_then(|source| {
+                            if let Some(search) = &control.search {
+                                let dir = stage_candidate_override(
+                                    source.as_deref().unwrap_or(&work_dir), &work_dir,
+                                    &host_leg_dir.join("verify_tmp"), &spec_arc.keep)?;
+                                snapshot = Some(dir.clone());
+                                if !search.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .register(&dir, &spec_arc.keep)? {
+                                    return Err(Error::Usage("RC2 skipped unchanged or repeated files. No evaluation used. Check that your edit succeeded before retrying.".to_owned()));
+                                }
+                                control.admit().map_err(Error::Usage)?;
+                                Ok((dir, None))
+                            } else {
+                                control.admit().map_err(Error::Usage)?;
+                                Ok((work_dir.clone(), source))
                             }
-                            Err(reason) => deny_ipc_eval_request(&claim_path, &ipc_c, reason),
+                        });
+                        let (work, candidate) = match prepared {
+                            Ok(value) => value,
+                            Err(error) => {
+                                if let Some(dir) = snapshot {
+                                    drop(remove_tree_force(&dir));
+                                }
+                                reply_eval(&response_path, Err(error), "");
+                                continue;
+                            }
+                        };
+                        let base = base_dir.clone();
+                        let host = host_leg_dir.clone();
+                        let spec = Arc::clone(&spec_arc);
+                        let logger = pool_logger.clone();
+                        let control = Arc::clone(&control);
+                        thread::spawn(move || {
+                            let result = execute_worker_eval_against_dirs(
+                                &base,
+                                &work,
+                                &host,
+                                &spec,
+                                candidate.as_deref(),
+                                logger.as_ref(),
+                                request.mechanism.as_deref(),
+                            );
+                            if let Some(dir) = snapshot {
+                                drop(remove_tree_force(&dir));
+                            }
+                            let note = control.search.as_ref().map_or("", |search| {
+                                search
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .feedback(result.as_ref().ok().map(|r| r.2))
+                            });
+                            reply_eval(&response_path, result, note);
+                            control.finish();
                         });
                     }
                 }
@@ -968,81 +1025,53 @@ impl Drop for WorkerEvalServer {
     }
 }
 
-fn handle_ipc_eval_request(
-    claim_path: &Path,
-    base_dir: &Path,
-    work_dir: &Path,
-    ipc_dir: &Path,
-    host_leg_dir: &Path,
-    spec: &WorkerEvalSpec,
-    pool_logger: Option<&PoolEvalLogger>,
-) {
-    let raw_bytes = fs::read(claim_path);
-    drop(fs::remove_file(claim_path));
-    let Ok(bytes) = raw_bytes else {
-        return;
-    };
-    let Ok(req) = serde_json::from_slice::<IpcEvalRequest>(&bytes) else {
-        return;
-    };
-    let resp_path = ipc_dir.join(format!("resp-{}.json", req.req_id));
-    let resolved_override = match req.staged_rel.as_deref() {
-        None => Ok(None),
-        Some(rel) => resolve_safe_staged_rel(ipc_dir, rel).map(Some),
-    };
-    let resp = match resolved_override {
+fn reply_eval(path: &Path, result: Result<(String, String, f64)>, note: &str) {
+    let mut response = match result {
+        Ok((stdout, stderr, _)) => IpcEvalResponse {
+            ok: true,
+            stdout,
+            stderr,
+            error: String::new(),
+        },
         Err(err) => IpcEvalResponse {
             ok: false,
             stdout: String::new(),
             stderr: String::new(),
             error: err.to_string(),
         },
-        Ok(cand_opt) => match execute_worker_eval_against_dirs(
-            base_dir,
-            work_dir,
-            host_leg_dir,
-            spec,
-            cand_opt.as_deref(),
-            pool_logger,
-            req.mechanism.as_deref(),
-        ) {
-            Ok((stdout, stderr)) => IpcEvalResponse {
-                ok: true,
-                stdout,
-                stderr,
-                error: String::new(),
-            },
-            Err(err) => IpcEvalResponse {
-                ok: false,
-                stdout: String::new(),
-                stderr: String::new(),
-                error: err.to_string(),
-            },
-        },
     };
-    drop(write_json_atomic(&resp_path, &resp));
+    if !note.is_empty() {
+        let message = if response.ok {
+            &mut response.stderr
+        } else {
+            &mut response.error
+        };
+        message.push('\n');
+        message.push_str(note);
+        message.push('\n');
+    }
+    drop(write_json_atomic(path, &response));
 }
 
-/// Answers a refused worker evaluation with `reason` without running the evaluator.
-fn deny_ipc_eval_request(claim_path: &Path, ipc_dir: &Path, reason: String) {
-    let raw_bytes = fs::read(claim_path);
-    drop(fs::remove_file(claim_path));
-    let Ok(bytes) = raw_bytes else {
-        return;
+/// Install a worker-only alias. Keep Python optional for non-Python tasks.
+fn install_python_alias(bin: &Path) -> Result<()> {
+    let Some(path) = std::env::var_os("PATH") else {
+        return Ok(());
     };
-    let Ok(req) = serde_json::from_slice::<IpcEvalRequest>(&bytes) else {
-        return;
+    let available = |name: &str| std::env::split_paths(&path).any(|dir| dir.join(name).is_file());
+    let (alias, command) = if available("python3") {
+        ("python", "python3")
+    } else if available("python") {
+        ("python3", "python")
+    } else {
+        return Ok(());
     };
-    let resp = IpcEvalResponse {
-        ok: false,
-        stdout: String::new(),
-        stderr: String::new(),
-        error: reason,
-    };
-    drop(write_json_atomic(
-        &ipc_dir.join(format!("resp-{}.json", req.req_id)),
-        &resp,
-    ));
+    let file = bin.join(alias);
+    fs::write(&file, format!("#!/bin/sh\nexec {command} \"$@\"\n"))
+        .map_err(|e| Error::io("write worker Python alias", &file, e))?;
+    set_executable(&file)?;
+    set_readonly_file(&file);
+    Ok(())
 }
 
 fn resolve_safe_staged_rel(ipc_dir: &Path, raw_rel: &str) -> Result<PathBuf> {

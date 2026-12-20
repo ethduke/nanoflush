@@ -140,3 +140,16 @@ verdict tied to the parent fingerprint as `GateVerdict` does now.
   its own sealer (`stage_readonly_kit`).
 - **`init` accepts run-only flags and ignores them** (the allowed-flag list is shared), so
   `--kit` or `--paired-reads` on `nanoflush init` does nothing and says nothing.
+
+## RC2
+
+Use `--rc2` on a new run. The flag enables the archive. All other search flags keep their existing meanings.
+For an isolated comparison, use the same build, task, model, budget and review settings for both arms.
+Enable `--rc2` in only one arm. Start each arm in a separate workspace.
+
+- The worker gets a local Python alias in its session folder. The host installation stays unchanged.
+- The evaluator takes a snapshot before it checks for duplicates. The fingerprint includes file lengths and all bytes, including indentation. The check covers the seed and all attempts in that session. A failed attempt also counts as a repeat. For a noisy score, use paired checks at promotion. The 64-bit fingerprints can collide.
+- The archive lists the last error for up to three different methods. A later valid evaluation with the same label clears the error. The worker can inspect one failed program in `kit/failed_attempt/` if its exact fingerprint matches the record. The runner never promotes that copy directly.
+- For text files, a merge parent must contribute a line missing from both the initial program and the current seed. This check ignores blank lines, leading and trailing whitespace and lines that start with `#` or `//`. It can miss useful changes in line order or indentation. It does not establish that a merge will help.
+- Two consecutive evaluations that each fail to improve the session best by at least 1% trigger a request for a different design. This advice does not change the promotion threshold.
+- The repair window is one quarter of the session time limit in whole seconds, up to 30 seconds. At the boundary the runner interrupts an active turn and resumes the same session in the same workspace. The agent must supply a session ID. The interruption can leave a model call without a final usage report. Hard time, cost and evaluation limits still apply. The worker gets a request to save an evaluation for repairs. It can exhaust the allowance earlier.

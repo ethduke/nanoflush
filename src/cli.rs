@@ -29,10 +29,11 @@ const DEFAULT_SOLO_LEGS: u32 = 5;
 const DEFAULT_EVAL_TIMEOUT_SECS: u64 = 300;
 const DEFAULT_LEG_TIMEOUT_SECS: u64 = 7_200;
 
-const BOOLEAN_FLAGS: [&str; 18] = [
+const BOOLEAN_FLAGS: [&str; 19] = [
     "change-rules",
     "verifier",
     "archive",
+    "rc2",
     "no-hint",
     "help",
     "version",
@@ -98,6 +99,8 @@ options:
       --leg-minutes M              [nanoflush] fixed leg budget: a leg ends after M minutes of wall-clock (implies --no-referee; same resume rule)
       --eval-budget N              [nanoflush] stop launching legs and refuse worker evaluations once the run has made N evaluations
                                    (worker reads, verification and paired-gate reads all count; persisted in state.json)
+      --rc2                        [nanoflush] enable repair time, exact duplicate checks, structural search and failure notes
+                                   (implies --archive). Combine with --merge-every or --method swarm-evolve for selective merges
       --archive                    [nanoflush] record every candidate a worker evaluates (failures included) in archive.jsonl with a copy of
                                    its files, ask workers to label each with `nanoclimb-eval --mechanism NAME`, and give every leg a digest
                                    of the archive as kit/ARCHIVE.md
@@ -436,6 +439,7 @@ const fn init_and_auto_allowed_bools() -> &'static [&'static str] {
         "change-rules",
         "verifier",
         "archive",
+        "rc2",
         "no-hint",
         "hint-first-leg",
         "direct-tools",
@@ -453,6 +457,7 @@ const fn run_allowed_bools() -> &'static [&'static str] {
         "change-rules",
         "verifier",
         "archive",
+        "rc2",
         "no-hint",
         "hint-first-leg",
         "direct-tools",
@@ -742,6 +747,7 @@ fn execute_legs(
             eval_meter,
             swarm: SwarmRules {
                 archive: settings.archive,
+                rc2: settings.rc2,
                 merge_every: settings.merge_every,
                 verifier: settings.verifier,
             },
@@ -821,6 +827,7 @@ fn fork_settings_from_flags(parsed: &ParsedArgs) -> Result<ForkSettings> {
         promote_bar_pct,
         verifier: parsed.flag("verifier"),
         archive: parsed.flag("archive"),
+        rc2: parsed.flag("rc2"),
         merge_every,
         evals_per_leg,
         leg_minutes,

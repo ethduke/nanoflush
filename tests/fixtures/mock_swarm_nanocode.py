@@ -74,6 +74,14 @@ script = json.loads(os.environ["NANOFLUSH_TEST_SCRIPT"])
 steps = script[leg] if leg < len(script) else []
 seq = 2
 for step in steps:
+    if step.get("python_alias"):
+        for name in ("python", "python3"):
+            subprocess.run([name, "-c", "import sys; assert sys.version_info.major == 3"], check=True)
+        open(os.path.join(dump, "python-ok"), "w").close()
+    if step.get("repair"):
+        assert "--resume" in args and "Final repair window" in prompt
+        assert "return 41" in open("solver.py").read()
+        open(os.path.join(dump, "resumed"), "w").close()
     if "merge_minus" in step:
         cycles = min(cycles_in("solver.py"), cycles_in("kit/merge_parent/solver.py")) - step["merge_minus"]
     else:
@@ -83,7 +91,12 @@ for step in steps:
             f"# {step.get('note', 'candidate')}\n"
             f"def answer():\n    return {step.get('answer', 42)}\n\ndef cycles():\n    return {cycles}\n"
         )
+    if step.get("indent"):
+        source = open("solver.py").read().replace("    return", "        return")
+        open("solver.py", "w").write(source)
     cmd = ["nanoclimb-eval"]
+    if step.get("override"):
+        cmd.append("solver.py")
     if step.get("mech") is not None:
         cmd += ["--mechanism", step["mech"]]
     res = subprocess.run(cmd, capture_output=True, text=True)
@@ -91,5 +104,8 @@ for step in steps:
         log.write(json.dumps({"leg": leg, "cycles": cycles, "rc": res.returncode, "stderr": res.stderr.strip()}) + "\n")
     emit(seq, "tool.call", {"call_id": f"c{seq}", "tool": "Bash", "arguments": {"command": "nanoclimb-eval"}, "model_call_index": 1})
     seq += 1
+    if step.get("wait"):
+        import time
+        time.sleep(30)
 emit(seq, "model.call.completed", {"call_index": 1, "model": "claude-opus-5-5", "usage": {"input_tokens": 500, "output_tokens": 50, "cost": 0.25}})
 emit(seq + 1, "run.completed", {"status": "completed", "cost_usd": 0.25})

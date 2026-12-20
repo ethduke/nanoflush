@@ -88,6 +88,23 @@ The best file must pass the test between these two failures.
 Use `nanoflush --help` for all options.
 See the [experiment instructions](experiments/README.md) to compare builds.
 
+## RC2 (experimental)
+
+Add `--rc2` to the run command for a new experiment.
+Use `--leg-minutes 2 --evals-per-leg 8` for the session limits in the comparison.
+The runner saves this choice when you continue a run.
+
+- The worker can use `python` or `python3` if Python 3 is on the search path.
+- The runner skips the starting files and exact repeats in the same session. These checks use no evaluations.
+- After two attempts with less than 1% gain each, the runner asks the worker to try a different design.
+- A merge needs a second program with a distinct change. Use `--merge-every` or `--method swarm-evolve` to enable merges.
+- The next session gets up to three unresolved errors and one failed program for inspection.
+- In a two-minute session, the runner reserves the last 30 seconds for repairs. The worker needs time, model budget and evaluations left.
+
+RC2 enables `--archive`. It keeps the same critic rules.
+The [implementation notes](ROADMAP.md#rc2) give the limits of these checks.
+The preliminary results above cover RC0 and RC1 only.
+
 ## Tests
 
 ```sh

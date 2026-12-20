@@ -27,6 +27,7 @@ pub mod cost;
 pub mod error;
 pub mod eval;
 pub mod plan;
+pub(crate) mod rc2;
 pub mod referee;
 pub(crate) mod runner;
 pub mod settings;

@@ -4550,3 +4550,157 @@ fn noise_reads_measure_the_evaluator_and_change_no_decision() {
 
     drop(remove_tree_force(&root));
 }
+
+#[test]
+fn rc2_skips_duplicates_before_charging_and_preserves_indentation() {
+    let root = make_temp_dir("rc2-dedup");
+    let (repo, dump, out) = run_swarm_arm(
+        &root,
+        r#"[
+        [{"cycles":1000,"untouched":true,"python_alias":true},
+         {"cycles":900}, {"cycles":900,"override":true},
+         {"cycles":900,"indent":true,"override":true},
+         {"cycles":940}, {"cycles":900}, {"cycles":800}]
+    ]"#,
+        "keep",
+        &[
+            "--legs",
+            "1",
+            "--rc2",
+            "--evals-per-leg",
+            "4",
+            "--eval-budget",
+            "5",
+        ],
+    );
+    assert_run_ok(&out);
+    assert!(dump.join("python-ok").exists());
+    let prompt = fs::read_to_string(dump.join("prompt-0.txt")).unwrap();
+    assert!(!prompt.contains("confirm your baseline"));
+    let lines = read_json_lines(&dump.join("evals.log"));
+    for i in [0, 2, 5] {
+        assert!(
+            lines[i]["stderr"]
+                .as_str()
+                .unwrap()
+                .contains("No evaluation used"),
+            "{lines:?}"
+        );
+    }
+    assert!(
+        lines[4]["stderr"]
+            .as_str()
+            .unwrap()
+            .contains("different structure")
+    );
+    let records = read_json_lines(&repo.join(".nanoflush/archive.jsonl"));
+    assert_ne!(records[0]["hash"], records[1]["hash"]);
+    let state = read_json_file(&repo.join(".nanoflush/state.json"));
+    assert_eq!(state["fork_settings"]["rc2"], true);
+    assert_eq!(state["fork_settings"]["archive"], true);
+    assert_eq!(state["evals_used"], 5);
+    assert_eq!(state["incumbent_score"].as_f64(), Some(800.0));
+    let (_, legs) = read_history(&repo);
+    assert_eq!(legs[0]["worker_evals"], 4);
+    drop(remove_tree_force(&root));
+}
+
+#[test]
+fn rc2_carries_failure_notes_and_skips_redundant_merges() {
+    let root = make_temp_dir("rc2-merge");
+    let (repo, dump, out) = run_swarm_arm(
+        &root,
+        r#"[
+        [{"cycles":900,"mech":"first"},{"cycles":900,"mech":"renamed","note":"label only"},
+         {"cycles":850,"answer":41,"mech":"shuffle"}],
+        [{"cycles":800,"mech":"new layout"},{"cycles":820,"mech":"lookup"}],
+        [{"cycles":700,"mech":"combined"}]
+    ]"#,
+        "keep",
+        &["--legs", "3", "--rc2", "--merge-every", "1"],
+    );
+    assert_run_ok(&out);
+    let second = read_json_file(&dump.join("kit-1.json"));
+    let notes = second["ARCHIVE.md"].as_str().unwrap();
+    assert!(notes.contains("shuffle") && notes.contains("wrong answer"));
+    assert!(
+        second["failed_attempt/solver.py"]
+            .as_str()
+            .unwrap()
+            .contains("return 41")
+    );
+    assert!(second.get("merge_parent/solver.py").is_none());
+    let third = read_json_file(&dump.join("kit-2.json"));
+    assert!(
+        third["merge_parent/solver.py"]
+            .as_str()
+            .unwrap()
+            .contains("820")
+    );
+    let (_, legs) = read_history(&repo);
+    assert!(legs[1].get("merge_parent").is_none());
+    assert_eq!(legs[2]["merge_parent_mechanism"], "lookup");
+    drop(remove_tree_force(&root));
+}
+
+#[test]
+fn rc2_resumes_an_unfinished_repair_inside_one_leg() {
+    let root = make_temp_dir("rc2-repair");
+    let (repo, dump, out) = run_swarm_arm(
+        &root,
+        r#"[
+        [{"cycles":700,"answer":41,"mech":"blocked","wait":true}],
+        [{"cycles":700,"mech":"blocked","repair":true}]
+    ]"#,
+        "keep",
+        &[
+            "--legs",
+            "1",
+            "--rc2",
+            "--evals-per-leg",
+            "2",
+            "--leg-timeout",
+            "8",
+        ],
+    );
+    assert_run_ok(&out);
+    assert!(dump.join("resumed").exists());
+    let (_, legs) = read_history(&repo);
+    assert_eq!(legs.len(), 1);
+    assert_eq!(legs[0]["turns"], 2);
+    assert_eq!(legs[0]["worker_evals"], 2);
+    assert_eq!(
+        read_status_json(&repo)["incumbent_score"].as_f64(),
+        Some(700.0)
+    );
+    drop(remove_tree_force(&root));
+}
+
+#[test]
+fn rc2_resume_reuses_rules_and_retires_resolved_failures() {
+    let root = make_temp_dir("rc2-persist");
+    let script = r#"[
+        [{"cycles":900,"mech":"packing","answer":41}],
+        [{"cycles":900,"mech":"packing"}],
+        [{"cycles":800,"mech":"pipeline"}]
+    ]"#;
+    let (repo, dump, out) = run_swarm_arm(&root, script, "keep", &["--legs", "1", "--rc2"]);
+    assert_run_ok(&out);
+    assert_run_ok(&resume_swarm_arm(&root, script, &[]));
+    assert_run_ok(&resume_swarm_arm(&root, script, &[]));
+    assert_eq!(read_status_json(&repo)["fork_settings"]["rc2"], true);
+    assert!(
+        read_json_file(&dump.join("kit-1.json"))
+            .get("failed_attempt/solver.py")
+            .is_some()
+    );
+    let third = read_json_file(&dump.join("kit-2.json"));
+    assert!(third.get("failed_attempt/solver.py").is_none());
+    assert!(
+        !third["ARCHIVE.md"]
+            .as_str()
+            .unwrap()
+            .contains("wrong answer")
+    );
+    drop(remove_tree_force(&root));
+}

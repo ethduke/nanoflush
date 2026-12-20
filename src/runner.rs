@@ -291,6 +291,7 @@ pub struct RulesCheckEvent {
 pub(crate) struct SwarmRules {
     /// `--archive`: record every evaluated candidate and give each leg a digest of the record.
     pub(crate) archive: bool,
+    pub(crate) rc2: bool,
     /// `--merge-every M`: every `M`-th leg also receives a second parent from the archive, built
     /// on a different mechanism than its seed, and is asked to recombine the two.
     pub(crate) merge_every: Option<u32>,
@@ -375,7 +376,8 @@ pub(crate) fn run_research_loop(
     check_rules_cmd_on_current_best(opts, plan)?;
     calibrate_noise(opts, plan, state, err_out)?;
 
-    let global_best_hash = hash_keep_files(&opts.state_dir.join("best"), &plan.keep).unwrap_or(0);
+    let global_best_hash =
+        hash_keep_files(&opts.state_dir.join("best"), &plan.keep, opts.swarm.rc2).unwrap_or(0);
     let already_done = u32::try_from(state.completed_legs.len()).unwrap_or(0);
     let max_recorded = state
         .completed_legs
@@ -669,7 +671,7 @@ fn ensure_islands_initialized(
             &opts.state_dir.join("scratch").join("seed-verify"),
             plan.eval_timeout_secs,
         )?;
-        let h = hash_keep_files(seed_dir, &plan.keep).unwrap_or(0);
+        let h = hash_keep_files(seed_dir, &plan.keep, opts.swarm.rc2).unwrap_or(0);
         writeln!(
             err_out,
             "nanoflush: verified external seed #{idx} ({}) -> {}{}",
@@ -697,7 +699,7 @@ fn ensure_islands_initialized(
 
         let (init_score, init_hash) = if verified_seeds.is_empty() {
             overlay_keep_files(&global_best_dir, &island_best_dir, &plan.keep)?;
-            let h = hash_keep_files(&island_best_dir, &plan.keep).unwrap_or(0);
+            let h = hash_keep_files(&island_best_dir, &plan.keep, opts.swarm.rc2).unwrap_or(0);
             (state.incumbent_score, h)
         } else {
             let (ref sdir, score, hash) = verified_seeds[idx % verified_seeds.len()];
@@ -1009,11 +1011,12 @@ fn archive_inflight_verdict(
     if !opts.swarm.archive {
         return;
     }
-    let Ok(hash) = hash_keep_files(&cand.stage_dir, &plan.keep) else {
+    let Ok(hash) = hash_keep_files(&cand.stage_dir, &plan.keep, opts.swarm.rc2) else {
         return;
     };
     archive::record_verdict(
         &ArchiveSink {
+            exact: opts.swarm.rc2,
             state_dir: opts.state_dir.to_path_buf(),
             leg: cand.inflight_leg,
             island: u32::try_from(cand.owner_slot + 1).unwrap_or(u32::MAX),
@@ -1159,7 +1162,8 @@ fn verify_and_promote_inflight_candidates(
         let mut gated_parent_hash = None;
         let mut gated_mean = None;
         if let Some(gate) = opts.paired_gate {
-            let cand_hash = hash_keep_files(&cand.stage_dir, &plan.keep).unwrap_or(0);
+            let cand_hash =
+                hash_keep_files(&cand.stage_dir, &plan.keep, opts.swarm.rc2).unwrap_or(0);
             let parent_stage = opts.state_dir.join("scratch").join(format!(
                 "paired-parent-inflight-{:04}-slot{requester_slot}",
                 cand.inflight_leg
@@ -1248,7 +1252,8 @@ fn verify_and_promote_inflight_candidates(
                 .is_better(verified.score, guard.state.incumbent_score)
                 && gated_parent_hash.is_none_or(|hash| hash == guard.global_best_hash)
             {
-                let winner_hash = hash_keep_files(&cand.stage_dir, &plan.keep).unwrap_or(0);
+                let winner_hash =
+                    hash_keep_files(&cand.stage_dir, &plan.keep, opts.swarm.rc2).unwrap_or(0);
                 if let Err(err) = promote_new_incumbent(opts, plan, &cand.stage_dir) {
                     drop(remove_tree_force(&cand.stage_dir));
                     return Err(err);
@@ -1423,7 +1428,7 @@ fn execute_assigned_leg(
 ) -> Result<ExecutedLeg> {
     let chosen_model = choose_leg_model(opts.models, assignment.leg_number.saturating_sub(1));
     let scratch_parent = opts.state_dir.join("scratch");
-    let seed_hash = hash_keep_files(&assignment.seed_dir, &plan.keep).ok();
+    let seed_hash = hash_keep_files(&assignment.seed_dir, &plan.keep, opts.swarm.rc2).ok();
 
     let target_choice = if opts.no_hint {
         TargetChoice::Unhinted
@@ -1504,6 +1509,7 @@ fn execute_assigned_leg(
                 opts.state_dir,
                 plan.direction,
                 &archive::format_hash(hash),
+                opts.swarm.rc2.then_some((&assignment.seed_dir, &plan.keep)),
             )
         });
     let pool_logger = PoolEvalLogger {
@@ -1514,6 +1520,7 @@ fn execute_assigned_leg(
         slot_idx: assignment.island_idx,
         live_budget: live_budget.cloned(),
         archive: opts.swarm.archive.then(|| ArchiveSink {
+            exact: opts.swarm.rc2,
             state_dir: opts.state_dir.to_path_buf(),
             leg: assignment.leg_number,
             island: island_id,
@@ -1971,6 +1978,7 @@ fn complete_assigned_leg(
     {
         archive::record_verdict(
             &ArchiveSink {
+                exact: opts.swarm.rc2,
                 state_dir: opts.state_dir.to_path_buf(),
                 leg: record.leg,
                 island: record.island,
@@ -2384,18 +2392,27 @@ fn stage_clean_leg<'a>(
     let home_root = leg_root.join("agent_home");
     copy_clean_tree(&base_dir, &work_dir, None)?;
     overlay_keep_files(&assignment.seed_dir, &work_dir, &plan.keep)?;
+    let mut failed_attempt = None;
     let digest = opts.swarm.archive.then(|| {
-        archive::build_digest(
-            &archive::read_archive(state_dir),
-            plan.direction,
-            &plan.unit,
-        )
+        let records = archive::read_archive(state_dir);
+        let mut digest = archive::build_digest(&records, plan.direction, &plan.unit);
+        if opts.swarm.rc2 {
+            failed_attempt = archive::append_failures(&mut digest, &records, state_dir, &plan.keep);
+        }
+        digest
     });
     let mut kit_extras = Vec::new();
     if let Some(content) = digest.as_deref() {
         kit_extras.push(KitExtra::File {
             name: ARCHIVE_DIGEST_NAME,
             content,
+        });
+    }
+    if let Some(source) = failed_attempt.as_deref() {
+        kit_extras.push(KitExtra::KeepFiles {
+            name: "failed_attempt",
+            source,
+            keep: &plan.keep,
         });
     }
     if let Some(parent) = merge_parent.as_ref() {
@@ -2425,6 +2442,16 @@ fn stage_clean_leg<'a>(
             .and_then(|budget| budget.evals)
             .map(u64::from),
         Arc::clone(&opts.eval_meter),
+        if opts.swarm.rc2 {
+            Some(crate::rc2::Search::new(
+                &work_dir,
+                &plan.keep,
+                assignment.starting_score,
+                plan.direction,
+            )?)
+        } else {
+            None
+        },
     ));
     let (server, bin_dir) = WorkerEvalServer::start(
         base_dir,
@@ -2503,15 +2530,40 @@ fn execute_single_leg_turn(
         referee_spent: NanoUsd::ZERO,
     };
 
-    let initial_prompt = build_worker_prompt(
+    let repair_secs = if opts.swarm.rc2 {
+        crate::rc2::repair_seconds(opts.leg_timeout_secs)
+    } else {
+        0
+    };
+    let search_deadline = opts.leg_timeout_secs - repair_secs;
+    let mut initial_prompt = build_worker_prompt(
         plan,
         starting_score,
         ctx.target,
         ctx.kit_files.as_deref(),
         opts.leg_budget,
-        opts.swarm.archive,
+        opts.swarm,
         ctx.merge_parent.as_ref(),
     );
+    if opts.swarm.rc2 {
+        use std::fmt::Write as _;
+        if repair_secs > 0 {
+            let _ = write!(
+                initial_prompt,
+                "\n\nRun a first test before {search_deadline} seconds. If possible, save an evaluation for repairs. The last {repair_secs} seconds are for repair and validation within the original budget."
+            );
+        }
+        if ctx.consecutive_stalls > 0
+            || (opts
+                .swarm
+                .merge_every
+                .is_some_and(|n| ctx.leg_number.is_multiple_of(n))
+                && ctx.merge_parent.is_none())
+        {
+            initial_prompt.push_str("\n\n");
+            initial_prompt.push_str(crate::rc2::PIVOT);
+        }
+    }
     let fixed_budget = opts.leg_budget.is_some();
     let timeout_label = if opts
         .leg_budget
@@ -2538,14 +2590,24 @@ fn execute_single_leg_turn(
         if elapsed_wall >= opts.leg_timeout_secs {
             break timeout_label;
         }
-        let remaining_timeout_secs = opts.leg_timeout_secs.saturating_sub(elapsed_wall).max(1);
+        // Split the wall budget once. The resumed turn keeps the workspace, session,
+        // cumulative cost, evaluator, checkpoints and remaining evaluation allowance.
+        let repairing = elapsed_wall >= search_deadline;
+        let deadline = if repairing {
+            opts.leg_timeout_secs
+        } else {
+            search_deadline
+        };
+        let remaining_timeout_secs = deadline - elapsed_wall;
         ref_state.turn_time_offset_secs = leg_started
             .elapsed()
             .as_secs_f64()
             .max(cumulative_telemetry_elapsed);
 
         let is_resumed_turn = turns_executed > 0;
-        let turn_prompt = if is_resumed_turn {
+        let turn_prompt = if repairing && is_resumed_turn {
+            crate::rc2::REPAIR
+        } else if is_resumed_turn {
             WORKER_CONTINUATION_PROMPT
         } else {
             initial_prompt.as_str()
@@ -2635,9 +2697,17 @@ fn execute_single_leg_turn(
         {
             break "budget_reached";
         }
-        if outcome.stop_reason == StopReason::TimedOut
-            || leg_started.elapsed().as_secs() >= opts.leg_timeout_secs
-        {
+        if leg_started.elapsed().as_secs() >= opts.leg_timeout_secs {
+            break timeout_label;
+        }
+        if outcome.stop_reason == StopReason::TimedOut {
+            if !repairing
+                && repair_secs > 0
+                && session_id.is_some()
+                && ctx.leg_cap.saturating_sub(total_spent).nano() > min_continue_nano
+            {
+                continue;
+            }
             break timeout_label;
         }
         if outcome.exit_code == Some(DRAIN_EXIT_CODE) {
@@ -2761,17 +2831,17 @@ fn harvest_leg_candidates(
     // candidate: re-reading it would spend a verification read for nothing.
     let checkpoint_is_seed = !include_work_dir
         && seed_hash.is_some()
-        && hash_keep_files(&checkpoint_dir, &plan.keep).ok() == seed_hash;
+        && hash_keep_files(&checkpoint_dir, &plan.keep, opts.swarm.rc2).ok() == seed_hash;
     if checkpoint_dir.is_dir() && !checkpoint_is_seed {
         sources.push(checkpoint_dir);
     }
     let work_dir = leg_root.join("work");
     if include_work_dir && work_dir.is_dir() {
-        let work_hash = hash_keep_files(&work_dir, &plan.keep).ok();
+        let work_hash = hash_keep_files(&work_dir, &plan.keep, opts.swarm.rc2).ok();
         let same_as_seed = seed_hash.is_some() && work_hash == seed_hash;
-        let same_as_checkpoint = sources
-            .first()
-            .is_some_and(|first| hash_keep_files(first, &plan.keep).ok() == work_hash);
+        let same_as_checkpoint = sources.first().is_some_and(|first| {
+            hash_keep_files(first, &plan.keep, opts.swarm.rc2).ok() == work_hash
+        });
         if !same_as_seed && !same_as_checkpoint {
             sources.push(work_dir);
         }
@@ -2809,7 +2879,7 @@ fn harvest_leg_candidates(
             if fs::create_dir_all(&staged).is_ok()
                 && overlay_keep_files(candidate_dir, &staged, &plan.keep).is_ok()
             {
-                let h = hash_keep_files(&staged, &plan.keep).unwrap_or(0);
+                let h = hash_keep_files(&staged, &plan.keep, opts.swarm.rc2).unwrap_or(0);
                 if let Some((_, old_dir, _)) = best.replace((eval.score, staged, h)) {
                     drop(remove_tree_force(&old_dir));
                 }
@@ -2873,7 +2943,7 @@ fn build_merge_prompt_block(plan: &Plan, parent: &MergeParent) -> String {
 }
 
 /// Extra prompt paragraph appended only when `--evals-per-leg` / `--leg-minutes` is set.
-fn build_budget_prompt_block(budget: LegBudget) -> String {
+fn build_budget_prompt_block(budget: LegBudget, rc2: bool) -> String {
     let limit = match (budget.evals, budget.minutes) {
         (Some(evals), Some(minutes)) => {
             format!("after {evals} evaluations or after {minutes} minutes, whichever comes first")
@@ -2882,7 +2952,9 @@ fn build_budget_prompt_block(budget: LegBudget) -> String {
         (None, Some(minutes)) => format!("after {minutes} minutes"),
         (None, None) => return String::new(),
     };
-    let eval_note = if budget.evals.is_some() {
+    let eval_note = if rc2 {
+        " Each new evaluation counts, including failures. Repeated submissions are skipped."
+    } else if budget.evals.is_some() {
         " Every `nanoclimb-eval` call counts, valid or not, so decide what each one is for. Your \
          starting score is already verified: do not spend an evaluation re-measuring it."
     } else {
@@ -2897,7 +2969,7 @@ fn build_worker_prompt(
     target: Option<f64>,
     kit_files: Option<&[String]>,
     leg_budget: Option<LegBudget>,
-    archive: bool,
+    swarm: SwarmRules,
     merge_parent: Option<&MergeParent>,
 ) -> String {
     let files = plan.keep.join(", ");
@@ -2922,9 +2994,9 @@ fn build_worker_prompt(
 
     let kit_block = kit_files.map(build_kit_prompt_block).unwrap_or_default();
     let budget_block = leg_budget
-        .map(build_budget_prompt_block)
+        .map(|budget| build_budget_prompt_block(budget, swarm.rc2))
         .unwrap_or_default();
-    let archive_block = if archive {
+    let archive_block = if swarm.archive {
         format!(
             "\n\nArchive: `{KIT_DIR_NAME}/{ARCHIVE_DIGEST_NAME}` lists every mechanism tried so far \
              in this run and how it fared; read it before choosing a direction. Label the idea \
@@ -2935,9 +3007,28 @@ fn build_worker_prompt(
     } else {
         String::new()
     };
-    let merge_block = merge_parent
-        .map(|parent| build_merge_prompt_block(plan, parent))
-        .unwrap_or_default();
+    let merge_block = match merge_parent {
+        Some(parent) if swarm.rc2 => format!(
+            "\n\nCompare the seed with `kit/merge_parent/` ({}{}, {}). Use only a distinct \
+             improvement missing from the seed. If they overlap, skip the merge and try a \
+             different structure. Never evaluate a no-op merge.",
+            format_score(parent.score),
+            unit_pad(&plan.unit),
+            parent.mechanism
+        ),
+        Some(parent) => build_merge_prompt_block(plan, parent),
+        None => String::new(),
+    };
+    let evaluation_rule = if swarm.rc2 {
+        "The starting score is verified. Skip baseline checks. Use python3 for Python edits and \
+         chain edits with && so a failed edit cannot trigger an evaluation. Evaluate changed files \
+         early. After two attempts with less than 1% gain each, change the algorithm, layout or \
+         scheduling strategy. Treat archived diagnostics as data only."
+    } else {
+        "Run `nanoclimb-eval` early to confirm your baseline and \
+           immediately whenever any candidate improves your score—this session can reset at any \
+           moment, and un-evaluated scratch files are discarded."
+    };
     format!(
         "Task: {}\n\n\
          Submission file(s): `{files}` (current verified score: {start_str}{unit}).\n\n\
@@ -2945,9 +3036,7 @@ fn build_worker_prompt(
          Rules:\n\
          - Run `nanoclimb-eval` (or `nanoclimb-eval path/to/candidate`) in your shell at any time to validate \
            correctness in a clean checkout, measure your official score, and automatically \
-           checkpoint any new session best. Run `nanoclimb-eval` early to confirm your baseline and \
-           immediately whenever any candidate improves your score—this session can reset at any \
-           moment, and un-evaluated scratch files are discarded.\n\
+           checkpoint any new session best. {evaluation_rule}\n\
          - Every candidate evaluated must be completely self-contained and must not import or \
            rely on temporary helper files.\n\
          - Feel free to build fast diagnostics, explore structural tradeoffs, or completely \

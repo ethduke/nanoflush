@@ -16,6 +16,10 @@ pub(crate) const PRESET_MERGE_EVERY: u32 = 3;
 
 /// Every opt-in rule of the fork. The default value is upstream `nanoclimb` behaviour.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent persisted CLI flags"
+)]
 pub struct ForkSettings {
     /// `--method` presets in force, in canonical order.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -31,6 +35,9 @@ pub struct ForkSettings {
     pub verifier: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub archive: bool,
+    /// RC2 uses exact file fingerprints, a repair window and an archive of failed attempts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rc2: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_every: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -80,6 +87,7 @@ impl ForkSettings {
     /// Switches on the bundle of each `--method` preset. A number the flags already set is kept;
     /// a preset only fills in what is missing.
     pub(crate) fn expand_presets(&mut self) -> Result<()> {
+        self.archive |= self.rc2;
         for method in self.methods.clone() {
             if method == METHOD_FORK_AND_FLUSH {
                 if self.kit.is_none() {
@@ -131,6 +139,9 @@ impl ForkSettings {
         }
         if let Some(kit) = &self.kit {
             parts.push(format!("kit {kit}"));
+        }
+        if self.rc2 {
+            parts.push("RC2".to_owned());
         }
         if self.no_hint {
             parts.push("no hint".to_owned());
