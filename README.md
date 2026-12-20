@@ -1,6 +1,10 @@
 # nanoflush
 
-[**nanoflush — Preliminary Results v0.1**](https://huggingface.co/datasets/ethduke/nanoflush-vliw) on Hugging Face includes the scores, plots and offline verification scripts for 18 VLIW trials comparing NanoClimb, nanoflush RC0 and nanoflush RC1 with the same advisory critic.
+[**nanoflush — Preliminary Results v0.1**](https://huggingface.co/datasets/ethduke/nanoflush-vliw) · [Trial data and analysis](experiments/results/guarded/README.md)
+
+nanoflush RC1 achieved a **58% reduction in median execution cycles** compared with NanoClimb across three-session VLIW trials, with substantially lower observed variance. The median fell from 31,805 to 13,348 simulated cycles for the same work.
+
+**The most interesting finding is consistency.** In the three-session trials, even RC1’s slowest result (13,901 cycles) beat NanoClimb’s fastest (19,062). This was a small pilot with three trials per build at each session count and the same advisory critic across builds. RC1’s median API-equivalent usage for three sessions was 11% higher than NanoClimb’s.
 
 > **This is a fork of [paradigmxyz/nanoclimb](https://github.com/paradigmxyz/nanoclimb)** (upstream `v0.4.0`, MIT OR Apache-2.0 — both licence files are kept unchanged). All credit for the runner, the Two-Gate referee, the host-isolated evaluator and the original NanoClimb results belongs to the upstream authors.
 >

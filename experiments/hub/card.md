@@ -18,12 +18,17 @@ CONFIGURATIONS
 
 **VLIW optimization · 18 trials · 36 worker sessions · 101 scored observations**
 
-Can a search agent use several short sessions to produce a faster kernel?
-On [Anthropic's VLIW task](https://github.com/anthropics/original_performance_takehome/tree/5452f74bd977807ac2e74f3d29432b9df6f25197),
-nanoflush RC1 finished first in all three long comparisons.
-Its median was **13,348 cycles**, 58.0% below the adapted NanoClimb baseline
-and 83.8% below RC0. The result is preliminary. Each condition
-has only three repetitions on one task.
+nanoflush RC1 achieved a **58% reduction in median execution cycles** compared with NanoClimb across three-session VLIW trials, with substantially lower observed variance. The median fell from 31,805 to 13,348 simulated cycles for the same work.
+
+**The most interesting finding is consistency.** In the three-session trials, even RC1’s slowest result (13,901 cycles) beat NanoClimb’s fastest (19,062). This was a small pilot with three trials per build at each session count and the same advisory critic across builds.
+
+The sample standard deviation measures how far the scores spread out
+around their mean. It was **1,344 cycles for RC1** and **54,431 for
+NanoClimb**. NanoClimb’s 119,062-cycle run accounts for much of that gap.
+More trials are needed to estimate how often either build will repeat
+these results.
+
+The benchmark uses [Anthropic’s VLIW task](https://github.com/anthropics/original_performance_takehome/tree/5452f74bd977807ac2e74f3d29432b9df6f25197). In three-session trials, RC1’s median API-equivalent usage was 11% higher than NanoClimb’s. RC1’s median cycle count was 83.8% below RC0’s.
 
 | Build with advisory review | 1 session | 3 sessions | 3-session range | Median usage for 3 sessions |
 | --- | ---: | ---: | ---: | ---: |
@@ -37,11 +42,34 @@ Each session count has its own independent trials.
 
 ![Score discovery and final scores by model use](./comparison.png)
 
+## Why do the lines go up?
+
+Higher on the chart means fewer simulated cycles and a faster kernel.
+The right panel connects medians from **separate groups of trials**.
+NanoClimb led the one-session group on frozen grading. Its higher cycle
+count in the three-session group does not mean it lost progress.
+
+To follow the same runs over time, the table below shows the median
+retained score after each session of the nine three-session trials.
+
+| Build | After session 1 | After session 2 | After session 3 |
+| --- | ---: | ---: | ---: |
+| NanoClimb | 147,734 | 147,734 | 31,805 |
+| nanoflush RC0 | 147,734 | 86,337 | 82,209 |
+| nanoflush RC1 | 98,583 | 13,901 | 13,348 |
+
+RC1 kept an improvement in all three runs by the end of session one.
+NanoClimb first improved in session three in all three runs. These
+records show when each build improved. They cannot isolate which search
+rule caused the difference.
+
 ## What the workers kept
 
 At the last usage point reached by all nine long trials (1.659795¢), the
 median retained scores were **13,901** for RC1, **82,209** for RC0
-and **147,734** for NanoClimb. A score enters the retained curve only after
+and **147,734** for NanoClimb. NanoClimb’s median stays flat because
+the shared cutoff comes before its final session finishes in all three runs.
+A score enters the retained curve only after
 the session and review finish. The discovery curve above includes earlier
 worker observations. The usage bars below include the entire trial.
 
@@ -49,11 +77,11 @@ worker observations. The usage bars below include the entire trial.
 
 ## Verify this snapshot
 
-Download the v0.1 results with the updated RC0 and RC1 labels. The original
-`v0.1` tag retains the original labels and the same measurements.
+Download the v0.1 results with the consistency analysis. The underlying
+trial measurements are unchanged from the original `v0.1` release.
 
 ```sh
-hf download ethduke/nanoflush-vliw --repo-type dataset --revision v0.1.1 --local-dir nanoflush-vliw
+hf download ethduke/nanoflush-vliw --repo-type dataset --revision v0.1.2 --local-dir nanoflush-vliw
 cd nanoflush-vliw
 python3 -B verify.py
 ```

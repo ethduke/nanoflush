@@ -1,10 +1,16 @@
 # VLIW comparison with protected tests and advisory review
 
-**nanoflush RC1 won each of the three matched three-session trials.**
-Its median of 13,348 cycles was 58.0% below NanoClimb and 83.8% below
-nanoflush RC0. Its median model use was about 11% higher than
-NanoClimb's and slightly lower than RC0's. It also led at equal
-measured usage. Three repetitions on one task give a preliminary result.
+nanoflush RC1 achieved a **58% reduction in median execution cycles** compared with NanoClimb across three-session VLIW trials, with substantially lower observed variance. The median fell from 31,805 to 13,348 simulated cycles for the same work.
+
+**The most interesting finding is consistency.** In the three-session trials, even RC1’s slowest result (13,901 cycles) beat NanoClimb’s fastest (19,062). This was a small pilot with three trials per build at each session count and the same advisory critic across builds.
+
+The sample standard deviation measures how far the scores spread out
+around their mean. It was **1,344 cycles for RC1** and **54,431 for
+NanoClimb**. NanoClimb’s 119,062-cycle run accounts for much of that gap.
+More trials are needed to estimate how often either build will repeat
+these results.
+
+In three-session trials, RC1’s median API-equivalent usage was 11% higher than NanoClimb’s. RC1’s median cycle count was 83.8% below RC0’s.
 
 | Build with advisory review | 1 session | 1 session, both suites | 3 sessions | 3 sessions, both suites | Median use for 3 sessions |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -13,17 +19,38 @@ measured usage. Three repetitions on one task give a preliminary result.
 | nanoflush RC1 | 19,001 | 19,001 | 13,348 | 13,348 | 2.10¢ |
 
 Scores are median cycles, lower is better. Each trial started fresh at
-147,734 cycles. The one-session and three-session groups are independent.
-The lines connecting their medians do not track a single run.
+147,734 cycles. The [session records](decisions.csv) track each trial separately.
 
 ![Best logged worker scores and rechecked final scores against API-equivalent model usage](comparison.png)
+
+## Why do the lines go up?
+
+Higher on the chart means fewer simulated cycles and a faster kernel.
+The right panel connects medians from **separate groups of trials**.
+NanoClimb led the one-session group on frozen grading. Its higher cycle
+count in the three-session group does not mean it lost progress.
+
+To follow the same runs over time, the table below shows the median
+retained score after each session of the nine three-session trials.
+
+| Build | After session 1 | After session 2 | After session 3 |
+| --- | ---: | ---: | ---: |
+| NanoClimb | 147,734 | 147,734 | 31,805 |
+| nanoflush RC0 | 147,734 | 86,337 | 82,209 |
+| nanoflush RC1 | 98,583 | 13,901 | 13,348 |
+
+RC1 kept an improvement in all three runs by the end of session one.
+NanoClimb first improved in session three in all three runs. These
+records show when each build improved. They cannot isolate which search
+rule caused the difference.
 
 ## What was available at equal usage?
 
 At **1.659795¢** of API-equivalent use, the smallest total among the nine
 long trials, the median retained scores were **13,901** for RC1,
-**82,209** for RC0 and **147,734** for NanoClimb. The latter still
-had the starter in at least two trials at that point. The curves below
+**82,209** for RC0 and **147,734** for NanoClimb. NanoClimb’s median
+stays flat because the shared cutoff comes before its final session
+finishes in all three runs. The curves below
 credit a promotion only once its session and review have finished.
 Requiring both test suites gives the same medians at this cutoff.
 

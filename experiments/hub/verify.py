@@ -4,7 +4,7 @@ import csv
 import hashlib
 from itertools import product
 from pathlib import Path
-from statistics import median
+from statistics import median, stdev
 
 ROOT = Path(__file__).resolve().parent
 START = 147734
@@ -58,6 +58,24 @@ def verify_curves(rows, events, metric, filename):
     check(actual == expected, filename)
     if metric == "retained":
         print(f"Common cutoff {stop*100:.6f} cents:", {r["arm"]: r["median"] for r in expected[-3:]})
+
+
+def verify_consistency(rows, steps):
+    """Recompute the three-session findings from final files and session decisions."""
+    scores = {}
+    for arm in ARMS:
+        group = [r for r in rows if r["arm"] == arm and r["tier"] == "solo-3"]
+        finals = scores[arm] = [r["final_score"] for r in group]
+        sessions = [median(d["retained"] for d in steps if d["tier"] == "solo-3"
+                           and d["arm"] == arm and d["leg"] == leg) for leg in (1, 2, 3)]
+        check(sessions[-1] == median(finals), arm + "/session median")
+        print(group[0]["build"], "session medians", [int(v) for v in sessions],
+              f"sample SD {stdev(finals):,.0f} cycles")
+    base, rc1 = scores["nanoclimb"], scores["after-review"]
+    reduction = 100 * (1 - median(rc1) / median(base))
+    check(round(reduction) == 58 and max(rc1) < min(base), "three-session comparison")
+    print(f"RC1 median reduction {reduction:.2f}%, slowest RC1 {max(rc1):,.0f}, "
+          f"fastest NanoClimb {min(base):,.0f} cycles")
 
 
 def verify():
@@ -129,6 +147,7 @@ def verify():
     for line in read("usage"):
         for field in line.keys() - {"arm", "trials"}:
             check(round(sum(r[field] for r in rows if r["arm"] == line["arm"]), 9) == line[field], field)
+    verify_consistency(rows, steps)
     verify_curves(rows, observations, "score", "curves")
     verify_curves(rows, steps, "retained", "retained_curves")
     verify_curves(rows, steps, "both_suites", "both_suites_curves")

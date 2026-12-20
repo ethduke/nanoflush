@@ -11,7 +11,7 @@ import sys
 HERE = Path(__file__).resolve().parent
 EXP = HERE.parent
 SOURCE = EXP / "results/guarded"
-OUT = EXP / "out/hub/nanoflush-vliw-v0.1.1"
+OUT = EXP / "out/hub/nanoflush-vliw-v0.1.2"
 TABLES = ("trials", "summary", "usage", "observations", "decisions", "validation",
           "developer_checks", "archive_discrepancies", "curves", "retained_curves",
           "both_suites_curves", "worker_calls")
