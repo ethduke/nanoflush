@@ -120,7 +120,7 @@ options:
       --rules-cmd CMD              [nanoflush] shell command that must exit 0 on a candidate (run in a fresh checkout, like an evaluation)
                                    before it can be promoted; checked before the paired gate
       --verifier                   [nanoflush] with --paired-reads: a candidate that passed the paired reads is also shown to an adversarial
-                                   model call that argues the gain is not real; anything but an explicit keep discards the candidate
+                                   critic. An objection blocks promotion only on a reproduced evaluator failure
       --promote-bar PERCENT        [nanoflush] with --paired-reads: promote only if the mean paired gain is > 0 and >= PERCENT (default: 0)
       --no-apply                   do not copy new record submissions back into workspace
       --reinit                     re-initialize .nanoflush/plan.json even if it already exists

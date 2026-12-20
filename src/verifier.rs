@@ -1,12 +1,6 @@
-//! `--verifier`: an adversarial check between the paired gate and promotion.
-//!
-//! A stateless model call is shown what the candidate changes (a line diff against the incumbent,
-//! plus the candidate file when it is short), the paired reads and the rules command if one is
-//! set, and is asked to argue that the gain is not real. Promotion needs an explicit `"keep"`. Everything
-//! else is a kill: a `"kill"` verdict, an unreadable reply, a timeout or a failed call. A call
-//! that fails outright is tried once more first, since the candidate has already cost its paired
-//! reads; a reply that was received is final. (The plateau referee does the opposite and fails
-//! open.)
+//! A stateless critic reviews the diff and successful paired reads. Its objection
+//! requests a host-controlled replay. Only a reproduced evaluator failure vetoes
+//! promotion. No text supplied by the critic is run as a command or test.
 
 use std::{fmt::Write as _, fs, path::Path};
 
@@ -15,7 +9,8 @@ use serde::{Deserialize, Serialize};
 use crate::{
     agent::{AgentTurnRequest, run_agent_turn},
     cost::{NanoUsd, sanitize_snippet},
-    eval::PairedRead,
+    error::Error,
+    eval::{EvalMeter, PairedRead, evaluate_clean},
     plan::{Plan, format_score},
     referee::{DEFAULT_REFEREE_THINKING, extract_json_object},
     workspace::{remove_tree_force, stage_isolated_agent_home},
@@ -32,22 +27,35 @@ const REASON_CHARS_MAX: usize = 300;
 /// The verifier's decision on one candidate, stored in its `paired_gate` history event.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct VerifierOutcome {
-    /// `"keep"` or `"kill"`.
+    /// Effective verdict. Older records contain "keep" or "kill".
+    /// New records also use "advisory" for unconfirmed objections or errors.
     pub verdict: String,
     pub reason: String,
     pub cost_usd: NanoUsd,
-    /// Why the verdict defaulted to `"kill"` (call failed, or no readable verdict in the reply).
+    /// Evidence from the configured evaluator, when the critic objected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replay: Option<Replay>,
+    /// A call failure or invalid reply is advisory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct Replay {
+    pub evals: u8,
+    pub confirmed: bool,
+    pub detail: String,
+}
+
 impl VerifierOutcome {
     pub(crate) fn keeps(&self) -> bool {
-        self.verdict == "keep"
+        self.verdict != "kill"
     }
 }
 
 pub(crate) struct VerifierRequest<'a> {
+    pub(crate) meter: &'a EvalMeter,
+    pub(crate) base: &'a Path,
     pub(crate) nc_bin: &'a Path,
     pub(crate) scratch_parent: &'a Path,
     pub(crate) plan: &'a Plan,
@@ -75,12 +83,87 @@ struct RawVerdict {
 pub(crate) fn run_verifier(req: &VerifierRequest<'_>) -> VerifierOutcome {
     let prompt = build_verifier_prompt(req);
     let first = run_verifier_once(req, &prompt);
-    if !first.call_failed {
-        return first.outcome;
+    let mut result = first.outcome;
+    if first.call_failed {
+        let mut second = run_verifier_once(req, &prompt).outcome;
+        second.cost_usd = second.cost_usd.saturating_add(result.cost_usd);
+        result = second;
     }
-    let mut second = run_verifier_once(req, &prompt).outcome;
-    second.cost_usd = second.cost_usd.saturating_add(first.outcome.cost_usd);
-    second
+    if result.verdict == "kill" {
+        let replay = replay_objection(req);
+        if !replay.confirmed {
+            "advisory".clone_into(&mut result.verdict);
+        }
+        result.replay = Some(replay);
+    }
+    result
+}
+
+/// Only use the plan's evaluator. Require two failing candidate reads with the
+/// same exit status around a successful control. Never spend reserved reads.
+fn replay_objection(req: &VerifierRequest<'_>) -> Replay {
+    let mut evidence = Replay {
+        evals: 0,
+        confirmed: false,
+        detail: String::new(),
+    };
+    let mut first_exit = None;
+    for (name, source) in [
+        ("candidate", req.candidate_dir),
+        ("incumbent", req.parent_dir),
+        ("candidate", req.candidate_dir),
+    ] {
+        if !req.meter.take_free(1) {
+            evidence.detail.push_str("No free evaluation budget.");
+            break;
+        }
+        evidence.evals += 1;
+        let read = evaluate_clean(
+            req.base,
+            source,
+            &req.plan.keep,
+            &req.plan.eval_command,
+            req.scratch_parent,
+            req.plan.eval_timeout_secs,
+        );
+        match read {
+            Ok(value) => {
+                let _ = write!(
+                    evidence.detail,
+                    "{name} scored {}. ",
+                    format_score(value.score)
+                );
+                if evidence.evals != 2 {
+                    break;
+                }
+            }
+            Err(Error::EvalFailed {
+                code: Some(code),
+                detail,
+            }) if (1..126).contains(&code) => {
+                let _ = write!(
+                    evidence.detail,
+                    "{name} exited {code} ({}). ",
+                    sanitize_snippet(&detail, REASON_CHARS_MAX)
+                );
+                if evidence.evals == 1 {
+                    first_exit = Some(code);
+                } else {
+                    evidence.confirmed = evidence.evals == 3 && first_exit == Some(code);
+                    break;
+                }
+            }
+            Err(err) => {
+                let _ = write!(
+                    evidence.detail,
+                    "{name} inconclusive ({})",
+                    sanitize_snippet(&err.to_string(), REASON_CHARS_MAX)
+                );
+                break;
+            }
+        }
+    }
+    evidence
 }
 
 struct VerifierAttempt {
@@ -119,9 +202,10 @@ fn run_verifier_once(req: &VerifierRequest<'_>, prompt: &str) -> VerifierAttempt
     let turn = run_agent_turn(&mut turn_req);
     drop(remove_tree_force(&temp_root));
 
-    let kill = |cost: NanoUsd, error: String| VerifierOutcome {
-        verdict: "kill".to_owned(),
-        reason: "no explicit keep from the verifier".to_owned(),
+    let advisory = |cost: NanoUsd, error: String| VerifierOutcome {
+        verdict: "advisory".to_owned(),
+        replay: None,
+        reason: "no usable recommendation from the verifier".to_owned(),
         cost_usd: cost,
         error: Some(error),
     };
@@ -131,14 +215,14 @@ fn run_verifier_once(req: &VerifierRequest<'_>, prompt: &str) -> VerifierAttempt
         done.telemetry.assistant_text().trim().is_empty()
     });
     let outcome = match turn {
-        Err(err) => kill(
+        Err(err) => advisory(
             NanoUsd::ZERO,
             sanitize_snippet(&err.to_string(), REASON_CHARS_MAX),
         ),
         Ok(done) => {
             let cost = done.telemetry.cost();
             match extract_json_object::<RawVerdict>(done.telemetry.assistant_text()) {
-                None if call_failed => kill(
+                None if call_failed => advisory(
                     cost,
                     format!(
                         "the verifier call returned no reply (exit code {})",
@@ -146,11 +230,18 @@ fn run_verifier_once(req: &VerifierRequest<'_>, prompt: &str) -> VerifierAttempt
                             .map_or_else(|| "none".to_owned(), |code| code.to_string())
                     ),
                 ),
-                None => kill(cost, "no JSON verdict in the verifier's reply".to_owned()),
+                None => advisory(cost, "no JSON verdict in the verifier's reply".to_owned()),
                 Some(raw) => {
-                    let keep = raw.verdict.trim().eq_ignore_ascii_case("keep");
+                    let verdict = raw.verdict.trim().to_ascii_lowercase();
+                    if !matches!(verdict.as_str(), "kill" | "keep") {
+                        return VerifierAttempt {
+                            outcome: advisory(cost, "unknown verifier verdict".to_owned()),
+                            call_failed,
+                        };
+                    }
                     VerifierOutcome {
-                        verdict: if keep { "keep" } else { "kill" }.to_owned(),
+                        verdict,
+                        replay: None,
                         reason: sanitize_snippet(&raw.reason, REASON_CHARS_MAX),
                         cost_usd: cost,
                         error: None,
@@ -353,7 +444,7 @@ fn build_verifier_prompt(req: &VerifierRequest<'_>) -> String {
          Reply with exactly one JSON object and nothing after it:\n\
          {{\"verdict\": \"keep\" or \"kill\", \"reason\": \"one or two sentences\"}}\n\
          Answer \"keep\" only if you looked for a reason to kill and found none that holds. \
-         Anything other than an explicit \"keep\" discards the candidate.",
+         Base your recommendation on the supplied evidence.",
         plan.goal,
         match plan.direction {
             crate::plan::Direction::Minimize => "lower",

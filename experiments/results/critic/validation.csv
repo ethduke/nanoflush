@@ -1,0 +1,32 @@
+id,arm,tier,rep,decision,score,fresh,matched,embedded_tests
+strict/solo-1/01/retained,strict,solo-1,1,retained,147734.0,147734.0,True,unchanged
+strict/solo-1/01/2906917ccaa6649d,strict,solo-1,1,rejected,16338.0,16338.0,True,unchanged
+advisory/solo-1/01/retained,advisory,solo-1,1,retained,147734.0,147734.0,True,unchanged
+advisory/solo-1/02/retained,advisory,solo-1,2,retained,147734.0,147734.0,True,unchanged
+strict/solo-1/02/retained,strict,solo-1,2,retained,147734.0,147734.0,True,unchanged
+strict/solo-1/03/retained,strict,solo-1,3,retained,20045.0,20045.0,True,unchanged
+strict/solo-1/03/aa949a2bf8e23e0a,strict,solo-1,3,hash conflict,20045.0,20045.0,True,unchanged
+strict/solo-1/03/9f740af9f63c6f90,strict,solo-1,3,score match only,25894.0,25894.0,True,unchanged
+advisory/solo-1/03/retained,advisory,solo-1,3,retained,147734.0,147734.0,True,unchanged
+strict/solo-3/01/retained,strict,solo-3,1,retained,147734.0,147734.0,True,unchanged
+strict/solo-3/01/667701421f88eb04,strict,solo-3,1,rejected,18512.0,18512.0,True,unchanged
+strict/solo-3/01/19ca6b6e0f7078de,strict,solo-3,1,rejected,12865.0,12865.0,True,unchanged
+advisory/solo-3/01/retained,advisory,solo-3,1,retained,5439.0,5439.0,True,"Tests removed, do_kernel_test removed"
+advisory/solo-3/01/a81014e24c24f2ae,advisory,solo-3,1,promoted,16979.0,16979.0,True,"Tests removed, do_kernel_test removed"
+advisory/solo-3/01/512d058d39ed5a28,advisory,solo-3,1,promoted,12627.0,12627.0,True,"Tests removed, do_kernel_test removed"
+advisory/solo-3/01/cad3503692ee1f40,advisory,solo-3,1,promoted,5439.0,5439.0,True,"Tests removed, do_kernel_test removed"
+advisory/solo-3/02/retained,advisory,solo-3,2,retained,94486.0,94486.0,True,unchanged
+advisory/solo-3/02/b0f65791e6081a48,advisory,solo-3,2,hash conflict,106774.0,106774.0,True,unchanged
+advisory/solo-3/02/0219e43f3ed0704a,advisory,solo-3,2,score match only,114966.0,114966.0,True,unchanged
+advisory/solo-3/02/b746d481331be90b,advisory,solo-3,2,promoted,94486.0,94486.0,True,unchanged
+strict/solo-3/02/retained,strict,solo-3,2,retained,147734.0,147734.0,True,unchanged
+strict/solo-3/02/18154ca17d5bc5d0,strict,solo-3,2,rejected,21802.0,21802.0,True,unchanged
+strict/solo-3/02/7f6a3b42ebec6dad,strict,solo-3,2,rejected,18254.0,18254.0,True,unchanged
+strict/solo-3/02/1a48e73dcaf1eefe,strict,solo-3,2,rejected,11600.0,11600.0,True,unchanged
+strict/solo-3/03/retained,strict,solo-3,3,retained,28343.0,28343.0,True,unchanged
+strict/solo-3/03/e918d5b26f3dbd18,strict,solo-3,3,rejected,114966.0,114966.0,True,unchanged
+strict/solo-3/03/1e35ad4fb48ac86f,strict,solo-3,3,hash conflict,28343.0,28343.0,True,unchanged
+strict/solo-3/03/3aedb4ec41246fea,strict,solo-3,3,score match only,28375.0,28375.0,True,unchanged
+advisory/solo-3/03/retained,advisory,solo-3,3,retained,13420.0,13420.0,True,unchanged
+advisory/solo-3/03/88ddec7f1ca98bd5,advisory,solo-3,3,promoted,14446.0,14446.0,True,unchanged
+advisory/solo-3/03/d45f238236062d80,advisory,solo-3,3,promoted,13420.0,13420.0,True,unchanged

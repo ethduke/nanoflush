@@ -1,0 +1,4 @@
+run,leg,verdict_hash,promoted,paired_scores,verdict_score,candidate_score,same_score_hashes
+strict/solo-1/03,1,aa949a2bf8e23e0a,True,20045.0 20045.0 20045.0 20045.0,25894.0,20045.0,9f740af9f63c6f90
+advisory/solo-3/02,1,b0f65791e6081a48,True,106774.0 106774.0 106774.0 106774.0,114966.0,106774.0,0219e43f3ed0704a
+strict/solo-3/03,3,1e35ad4fb48ac86f,True,28343.0 28343.0 28343.0 28343.0,28375.0,28343.0,3aedb4ec41246fea

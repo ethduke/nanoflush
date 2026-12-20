@@ -1,0 +1,134 @@
+---
+pretty_name: "nanoflush — Preliminary Results v0.1"
+language:
+- en
+size_categories:
+- n<1K
+tags:
+- benchmark
+- code-optimization
+- evaluation
+- coding-agents
+- vliw
+configs:
+CONFIGURATIONS
+---
+
+# nanoflush — Preliminary Results v0.1
+
+**VLIW optimization · 18 trials · 36 worker sessions · 101 scored observations**
+
+Can a search agent use several short sessions to produce a faster kernel?
+On [Anthropic's VLIW task](https://github.com/anthropics/original_performance_takehome/tree/5452f74bd977807ac2e74f3d29432b9df6f25197),
+nanoflush RC1 finished first in all three long comparisons.
+Its median was **13,348 cycles**, 58.0% below the adapted NanoClimb baseline
+and 83.8% below RC0. The result is preliminary. Each condition
+has only three repetitions on one task.
+
+| Build with advisory review | 1 session | 3 sessions | 3-session range | Median usage for 3 sessions |
+| --- | ---: | ---: | ---: | ---: |
+| NanoClimb | 12,592 | 31,805 | 19,062–119,062 | 1.89¢ |
+| nanoflush RC0 | 114,966 | 82,209 | 14,416–147,734 | 2.12¢ |
+| nanoflush RC1 | 19,001 | **13,348** | 11,347–13,901 | 2.10¢ |
+
+Scores are median retained cycles, lower is better. Usage is estimated in
+US cents at API-equivalent rates. The starter took 147,734 cycles.
+Each session count has its own independent trials.
+
+![Score discovery and final scores by model use](./comparison.png)
+
+## What the workers kept
+
+At the last usage point reached by all nine long trials (1.659795¢), the
+median retained scores were **13,901** for RC1, **82,209** for RC0
+and **147,734** for NanoClimb. A score enters the retained curve only after
+the session and review finish. The discovery curve above includes earlier
+worker observations. The usage bars below include the entire trial.
+
+![Retained scores at equal usage and usage by role](./matched.png)
+
+## Verify this snapshot
+
+Download the v0.1 results with the updated RC0 and RC1 labels. The original
+`v0.1` tag retains the original labels and the same measurements.
+
+```sh
+hf download ethduke/nanoflush-vliw --repo-type dataset --revision v0.1.1 --local-dir nanoflush-vliw
+cd nanoflush-vliw
+python3 -B verify.py
+```
+
+The offline check uses Python 3.10+ and its standard library. It verifies
+SHA-256 checksums, recomputes worker prices from token counts, reconciles
+role totals, follows promotions through the audit tables, and rebuilds
+medians and all three curves. To recreate the PNGs, install Matplotlib
+(3.10.8 used here) and run `python3 -B verify.py --plots rebuilt`.
+
+These checks establish internal consistency against the selected revision.
+The underlying kernels, model transcripts and account data are withheld.
+File hashes identify the submissions. Independent kernel execution and
+authentication of the original model calls require separate evidence.
+
+## Protocol and exceptions
+
+The challenge is to reduce simulated cycles on a Very Long Instruction Word
+(VLIW) processor. Each run used GPT-6 Luna with medium reasoning, one worker
+and up to 120 seconds per worker session, plus grading and review. The three
+builds ran concurrently in fresh workspaces with rotating launch order.
+
+- **NanoClimb** uses [NanoClimb bd6ecb1](https://github.com/paradigmxyz/nanoclimb/commit/bd6ecb1)
+  with hints, a plateau referee and an experimental review adapter.
+- **nanoflush RC0** uses [fac7552](https://github.com/ethduke/nanoflush/commit/fac7552) with advisory review backported.
+- **nanoflush RC1** uses [e3c26ca](https://github.com/ethduke/nanoflush/commit/e3c26ca) with the advisory patch. Both builds
+  use Fork-and-Flush and SwarmEvolve, the same notes, up to eight worker
+  evaluations per session and an archive with a merge opportunity every
+  third session. Build revisions and patch hashes are in the trials table.
+
+Each build compares improvements over four paired reads. The critic can
+block an improvement only after reproducible failure. Of 22 reviews,
+20 raised objections. Each replay passed, so none caused a veto.
+The comparison measures the build configurations under a common critic.
+It cannot isolate the critic's effect.
+
+All 18 retained files preserved the original tests and passed fresh frozen
+checks. The host verified the simulator and test hashes, original imports,
+embedded test definitions and source from `BASELINE` to EOF before grading.
+One frozen read reports the maximum cycles across eight fresh inputs.
+
+- **Extra developer checks.** One short NanoClimb result (10,193 cycles)
+  failed two intermediate debug checks after the run. Using the last
+  promotion passing both suites, or the starter if none did, changes
+  NanoClimb's one-session median to 21,085. RC1 wins that comparison
+  at 19,001. All nine final long-trial files passed both suites.
+- **Score correction.** RC0 long trial 1 recorded 14,928. All four
+  paired reads and fresh checks of the saved files gave 14,416. Both
+  values are preserved in the dataset.
+
+![Individual trials with developer test exception](./retention.png)
+
+## Reading the tables
+
+The [nanoflush repository](https://github.com/ethduke/nanoflush) includes the
+[experiment plan](https://github.com/ethduke/nanoflush/blob/main/experiments/arms.guarded.toml) and review adapters.
+The trials table shows the build name alongside the original IDs.
+`before-review` identifies nanoflush RC0 and `after-review` identifies nanoflush RC1.
+
+Choose a configuration in the dataset viewer. Join trials on `arm`,
+`tier` and `rep`. A `leg` is one worker session. The `test` split contains
+measurements only.
+
+| Configuration | Unit and purpose |
+| --- | --- |
+| trials, summary | One row per trial or build × session count. Compare final_score with both_suites. |
+| observations, decisions | Worker scores and session outcomes. cost_usd is cumulative within the trial. |
+| worker_calls, usage | Completed worker token counts per call and totals by build. Cached tokens are included in input_tokens. |
+| curves, retained_curves, both_suites_curves | Best observed, retained and developer-checked scores at common usage points. |
+| validation, developer_checks | Frozen rechecks and extra developer tests by submission ID and SHA-256. |
+| archive_discrepancies | The score correction and paired readings. |
+
+The estimated total is **$0.24987559**, including $0.01155680 for review.
+This is a usage comparison for subscription runs. Thirty unfinished worker
+requests may have consumed unmetered quota. Auxiliary role costs come from
+runner records, with hints and other usage estimated by residual. The
+worker rates in `verify.py` are the pinned experiment rates. No live pricing
+or model access is needed to verify these results.

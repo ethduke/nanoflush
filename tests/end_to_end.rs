@@ -3271,6 +3271,16 @@ fn run_swarm_arm(
     verifier: &str,
     extra: &[&str],
 ) -> (PathBuf, PathBuf, std::process::Output) {
+    run_swarm_arm_with_eval(root, script, verifier, extra, SAMPLE_EVAL)
+}
+
+fn run_swarm_arm_with_eval(
+    root: &Path,
+    script: &str,
+    verifier: &str,
+    extra: &[&str],
+    eval: &str,
+) -> (PathBuf, PathBuf, std::process::Output) {
     fs::create_dir_all(root).expect("create arm root");
     let repo = stage_sample_repo(root);
     let dump = root.join("dump");
@@ -3285,7 +3295,7 @@ fn run_swarm_arm(
         "--keep",
         "solver.py",
         "--eval",
-        SAMPLE_EVAL,
+        eval,
         "--min",
         "--unit",
         "cycles",
@@ -3635,7 +3645,63 @@ fn merge_every_gives_a_leg_a_second_parent_from_a_different_mechanism() {
 const VERIFIER_SCRIPT: &str = r#"[[{"cycles": 900, "mech": "unrolling"}]]"#;
 
 #[test]
-fn verifier_needs_an_explicit_keep_and_kills_by_default() {
+fn verifier_veto_requires_repeat_failure_and_a_passing_control() {
+    let root = make_temp_dir("verifier-proof");
+    for (case, failure, cap, reads, veto) in [
+        ("repeat", "grep -q 900 solver.py && exit 2", "9", 3, true),
+        ("control-failed", "exit 2", "9", 2, false),
+        ("no-budget", "exit 2", "6", 0, false),
+        (
+            "partial-budget",
+            "grep -q 900 solver.py && exit 2",
+            "8",
+            2,
+            false,
+        ),
+        (
+            "flaky",
+            r#"if [ ! -f "$NANOFLUSH_TEST_DUMP/once" ]; then touch "$NANOFLUSH_TEST_DUMP/once"; exit 2; fi"#,
+            "9",
+            3,
+            false,
+        ),
+    ] {
+        // The mock writes this sentinel only after the screen and both paired reads.
+        let eval = format!(
+            r#"if [ -f "$NANOFLUSH_TEST_DUMP/verifier_calls" ]; then {failure}; fi
+{SAMPLE_EVAL}"#
+        );
+        let (repo, _, out) = run_swarm_arm_with_eval(
+            &root.join(case),
+            VERIFIER_SCRIPT,
+            "kill",
+            &[
+                "--legs",
+                "1",
+                "--paired-reads",
+                "2",
+                "--verifier",
+                "--eval-budget",
+                cap,
+            ],
+            &eval,
+        );
+        assert_run_ok(&out);
+        let (gates, _) = read_history(&repo);
+        let verdict = &gates[0]["verifier"];
+        assert_eq!(verdict["replay"]["evals"], reads, "{case}");
+        assert_eq!(verdict["replay"]["confirmed"], veto, "{case}");
+        assert_eq!(verdict["verdict"], if veto { "kill" } else { "advisory" });
+        assert_eq!(gates[0]["passed"], !veto);
+        let status = read_status_json(&repo);
+        assert_eq!(status["evals_used"], 6 + reads);
+        assert_eq!(status["incumbent_score"], if veto { 1000.0 } else { 900.0 });
+    }
+    drop(remove_tree_force(&root));
+}
+
+#[test]
+fn verifier_is_advisory_unless_the_evaluator_reproduces_a_failure() {
     let root = make_temp_dir("verifier");
     let gated = ["--legs", "1", "--paired-reads", "2"];
     let with_verifier = ["--legs", "1", "--paired-reads", "2", "--verifier"];
@@ -3693,7 +3759,7 @@ fn verifier_needs_an_explicit_keep_and_kills_by_default() {
         assert!(prompt.contains(needle), "missing {needle:?} in:\n{prompt}");
     }
 
-    // "kill", an unreadable reply and a failed call all discard the candidate.
+    // "kill", an unreadable reply and a failed call cannot discard a passing candidate.
     for (mode, error_needle) in [
         ("kill", None),
         ("garbage", Some("no JSON verdict")),
@@ -3704,14 +3770,16 @@ fn verifier_needs_an_explicit_keep_and_kills_by_default() {
         let (gates, legs) = read_history(&repo);
         assert_eq!(gates.len(), 1, "{mode}");
         assert_eq!(gates[0]["mean_gain_pct"].as_f64(), Some(10.0), "{mode}");
-        assert_eq!(gates[0]["passed"].as_bool(), Some(false), "{mode}");
+        assert_eq!(gates[0]["passed"].as_bool(), Some(true), "{mode}");
         assert_eq!(
             gates[0]["verifier"]["verdict"].as_str(),
-            Some("kill"),
+            Some("advisory"),
             "{mode}"
         );
         match error_needle {
             None => {
+                assert_eq!(gates[0]["verifier"]["replay"]["evals"], 1);
+                assert_eq!(gates[0]["verifier"]["replay"]["confirmed"], false);
                 assert!(gates[0]["verifier"].get("error").is_none());
                 assert_eq!(
                     gates[0]["verifier"]["reason"].as_str(),
@@ -3727,19 +3795,19 @@ fn verifier_needs_an_explicit_keep_and_kills_by_default() {
                 gates[0]["verifier"]
             ),
         }
-        assert_eq!(legs[0]["gate_rejected"].as_bool(), Some(true), "{mode}");
+        assert!(legs[0].get("gate_rejected").is_none());
         assert_eq!(
             legs[0]["improved_incumbent"].as_bool(),
-            Some(false),
+            Some(true),
             "{mode}"
         );
         assert_eq!(
             read_status_json(&repo)["incumbent_score"].as_f64(),
-            Some(1000.0),
+            Some(900.0),
             "{mode}"
         );
         assert!(
-            String::from_utf8_lossy(&out.stderr).contains("verifier KILL"),
+            String::from_utf8_lossy(&out.stderr).contains("verifier ADVISORY"),
             "{mode}: {}",
             String::from_utf8_lossy(&out.stderr)
         );
@@ -3794,7 +3862,7 @@ fn verifier_needs_an_explicit_keep_and_kills_by_default() {
     assert!(gates[0].get("verifier").is_none());
     assert!(!dump.join("verifier_calls").exists());
 
-    // With --archive the refusal reaches the archive's verdict line.
+    // With --archive an unsupported objection records a promotion.
     let (repo, _, out) = run_swarm_arm(
         &root.join("archived-kill"),
         VERIFIER_SCRIPT,
@@ -3814,8 +3882,8 @@ fn verifier_needs_an_explicit_keep_and_kills_by_default() {
         .iter()
         .find(|rec| rec["event"] == "verdict")
         .unwrap();
-    assert_eq!(verdict["promoted"].as_bool(), Some(false));
-    assert_eq!(verdict["gate_rejected"].as_bool(), Some(true));
+    assert_eq!(verdict["promoted"].as_bool(), Some(true));
+    assert_eq!(verdict["gate_rejected"].as_bool(), Some(false));
 
     let (_, _, out) = run_swarm_arm(&root.join("bad"), VERIFIER_SCRIPT, "keep", &["--verifier"]);
     assert!(!out.status.success());

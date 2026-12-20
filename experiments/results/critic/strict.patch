@@ -1,0 +1,11 @@
+--- a/src/verifier.rs
++++ b/src/verifier.rs
+@@ -353,7 +353,7 @@
+          Reply with exactly one JSON object and nothing after it:\n\
+          {{\"verdict\": \"keep\" or \"kill\", \"reason\": \"one or two sentences\"}}\n\
+          Answer \"keep\" only if you looked for a reason to kill and found none that holds. \
+-         Anything other than an explicit \"keep\" discards the candidate.",
++         Base your recommendation on the supplied evidence.",
+         plan.goal,
+         match plan.direction {
+             crate::plan::Direction::Minimize => "lower",

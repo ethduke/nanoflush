@@ -5,8 +5,7 @@ edition = "2024"
 rust-version = "1.97"
 publish = false
 license = "MIT OR Apache-2.0"
-# Local fork of https://github.com/paradigmxyz/nanoclimb (upstream v0.4.0); not published.
-repository = "https://github.com/paradigmxyz/nanoclimb"
+repository = "https://github.com/ethduke/nanoflush"
 description = "nanoflush: a fork of nanoclimb adding opt-in Fork-and-Flush rules (kit, paired-read promotion gate). Automated clean-reset, qualitative plateau-referee, and parallel swarm optimization runner for nanocode"
 
 [[bin]]

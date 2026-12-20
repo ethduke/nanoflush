@@ -1,6 +1,6 @@
 # nanoflush roadmap
 
-`nanoflush` is a local fork of [paradigmxyz/nanoclimb](https://github.com/paradigmxyz/nanoclimb)
+`nanoflush` is a fork of [paradigmxyz/nanoclimb](https://github.com/paradigmxyz/nanoclimb)
 v0.4.0. The goal is a same-plumbing comparison between nanoclimb's relay method and the
 Fork-and-Flush / SwarmEvolve method, with each rule of the latter behind its own flag. With no
 fork flag set, behaviour is upstream's.
@@ -16,7 +16,7 @@ fork flag set, behaviour is upstream's.
 | No numeric stretch target | `--no-hint` | `runner.rs` `execute_assigned_leg` |
 | Every candidate kept, by mechanism | `--archive` | `archive.rs`; `eval.rs` `execute_worker_eval_against_dirs`; `runner.rs` `stage_clean_leg`, `complete_assigned_leg` |
 | Merge legs | `--merge-every M` | `archive.rs` `pick_merge_parent`; `runner.rs` `execute_assigned_leg`, `build_merge_prompt_block`; `workspace.rs` `KitExtra` |
-| Adversarial verifier, kills by default | `--verifier` | `verifier.rs`; `runner.rs` `run_paired_gate` |
+| Advisory critic with evaluator replay | `--verifier` | `verifier.rs`; `runner.rs` `run_paired_gate` |
 | Rules command before promotion | `--rules-cmd CMD` | `eval.rs` `check_rules_clean`; `runner.rs` `run_rules_check`, both promotion sites |
 | One switch per method | `--method fork-and-flush`, `--method swarm-evolve` | `settings.rs` `ForkSettings::expand_presets`; `cli.rs` `fork_settings_from_flags` |
 | Rules recorded and kept across resumes | `--change-rules` | `settings.rs`; `cli.rs` `resolve_fork_settings`; `runner.rs` `RunState::fork_settings` |
@@ -93,10 +93,11 @@ stays the single screen read. What is left:
   left to the operator; the presets ignore it. Its reads are not counted against `--eval-budget`.
 - **Gate refusals are remembered** in `state.json` (`refused_pairs`: candidate and incumbent
   fingerprints). The same candidate is not read against the same incumbent again, at leg end,
-  mid-leg or as a copy handed in by a later leg. A refusal counts only when all reads came back
-  and the verifier, if on, answered; a failed verifier call is not remembered.
+  mid-leg or as a copy handed in by a later leg. A refusal counts when complete paired reads fail the gain
+  threshold or a critic objection reproduces an evaluator failure. Inconclusive objections
+  do not count. Existing runs keep their historical refusals. Start fresh to compare policies.
 - **A merge leg's second parent** is never a candidate the rules command refused, nor a former
-  incumbent. A candidate the paired gate refused is still eligible: it is valid but unproven.
+  incumbent. A candidate refused by the paired gate can still serve as a merge parent. Check replay evidence before reusing it.
 - **Archive verdicts** now come from both promotion paths and keep `gate_rejected` and
   `rules_rejected` apart. The digest still ranks mechanisms by their best single worker read.
 - **A fixed-budget leg whose worker never evaluates** is resumed until the leg timeout or its

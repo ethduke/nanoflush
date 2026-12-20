@@ -1,0 +1,57 @@
+diff --git a/bin/nanocode/src/stream.rs b/bin/nanocode/src/stream.rs
+index 74bb6c78b..152ad83f4 100644
+--- a/bin/nanocode/src/stream.rs
++++ b/bin/nanocode/src/stream.rs
+@@ -56,6 +56,7 @@ struct Replay {
+ 
+ pub struct Printer<O> {
+     answers: O,
++    json_events: bool,
+     pipe: Option<Pipe>,
+     notices: Vec<u8>,
+     block: Option<Block>,
+@@ -68,6 +69,7 @@ impl<O: Write> Printer<O> {
+     pub fn new(answers: O, terminal: bool) -> Self {
+         Self {
+             answers,
++            json_events: std::env::var_os("NANOFLUSH_JSON_EVENTS").is_some(),
+             pipe: (!terminal).then(|| Pipe {
+                 call: None,
+                 written: Vec::new(),
+@@ -92,6 +94,26 @@ impl<O: Write> Printer<O> {
+     }
+ 
+     pub fn event(&mut self, event: &AgentEvent, delta: Option<TextDeltaRef<'_>>) -> io::Result<()> {
++        if self.json_events {
++            if matches!(
++                event.kind,
++                AgentEventKind::InputAccepted
++                    | AgentEventKind::AssistantMessage
++                    | AgentEventKind::ToolCall
++                    | AgentEventKind::ToolResult
++                    | AgentEventKind::ModelCallStarted
++                    | AgentEventKind::ModelCallCompleted
++                    | AgentEventKind::ModelCallFailed
++                    | AgentEventKind::RunError
++                    | AgentEventKind::RunCompleted
++                    | AgentEventKind::RunFailed
++            ) {
++                serde_json::to_writer(&mut self.answers, event)?;
++                writeln!(self.answers)?;
++                self.answers.flush()?;
++            }
++            return Ok(());
++        }
+         if !matches!(
+             event.kind,
+             AgentEventKind::ReasoningSummaryDelta
+@@ -153,6 +175,9 @@ impl<O: Write> Printer<O> {
+     }
+ 
+     pub fn finish(mut self, final_message: &str) -> io::Result<()> {
++        if self.json_events {
++            return self.flush();
++        }
+         self.close()?;
+         self.settle()?;
+         if self.streamed.is_empty() {

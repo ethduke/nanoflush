@@ -7,13 +7,15 @@ re-read with the arm's own `eval --best` (a fresh evaluation, not the score the 
 and the plot shows the median of those re-reads against the median spend, one line per arm.
 
     run_arms.py build  CONFIG              build one release binary per arm
-    run_arms.py plan   CONFIG              list the runs still to do and their maximum cost
+    run_arms.py check  CONFIG              verify starter scores offline with each binary
+    run_arms.py plan   CONFIG              list the runs still to do and their budgets
     run_arms.py run    CONFIG --max-spend USD [--parallel N] [--dry-run]
     run_arms.py score  CONFIG              re-read final bests again (no model calls)
     run_arms.py plot   CONFIG              write results.csv and comparison.png
 
-`run` calls a real agent and spends real money. It refuses to start unless `--max-spend` covers
-the maximum cost of the runs still to do, and `--dry-run` only prints the commands.
+`run` consumes quota or money. It refuses to start unless `--max-spend` covers
+the planned budgets of the runs still to do, and `--dry-run` only prints the commands.
+In-flight calls can overshoot and subscriptions may use different accounting.
 
 Standard library only, except `plot`, which needs matplotlib.
 """
@@ -22,7 +24,9 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import csv
+import hashlib
 import json
+import math
 import os
 import shlex
 import shutil
@@ -30,8 +34,10 @@ import statistics
 import subprocess
 import sys
 import tarfile
+import tempfile
+import time
 import tomllib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -44,6 +50,10 @@ class Arm:
     label: str
     commit: str
     flags: tuple[str, ...]
+    patch: Path | None = None
+
+    def patch_id(self):
+        return hashlib.sha256(self.patch.read_bytes()).hexdigest() if self.patch else None
 
 
 @dataclass(frozen=True)
@@ -52,6 +62,7 @@ class Tier:
     workers: int
     budget_usd: float
     runs: int
+    legs: int | None = None
 
 
 @dataclass(frozen=True)
@@ -90,6 +101,7 @@ def load_config(path: Path) -> Config:
             label=arm.get("label", arm["name"]),
             commit=arm["commit"],
             flags=tuple(arm.get("flags", [])),
+            patch=(base / arm["patch"]).resolve() if "patch" in arm else None,
         )
         for arm in raw["arm"]
     )
@@ -100,9 +112,21 @@ def load_config(path: Path) -> Config:
     if len(set(names)) != len(names):
         fail("arm names must be unique")
     tiers = tuple(
-        Tier(tier["name"], int(tier["workers"]), float(tier["budget_usd"]), int(tier["runs"]))
+        Tier(tier["name"], int(tier["workers"]), float(tier["budget_usd"]), int(tier["runs"]), tier.get("legs"))
         for tier in raw["tier"]
     )
+    if len({t.name for t in tiers}) != len(tiers):
+        fail("tier names must be unique")
+    if int(raw.get("score", {}).get("final_reads", 3)) < 1:
+        fail("score.final_reads must be positive")
+    for t in tiers:
+        if t.legs is not None and (type(t.legs) is not int or t.legs < 1):
+            fail(f"invalid legs for {t.name}")
+        if t.workers < 1 or t.runs < 0 or not math.isfinite(t.budget_usd) or t.budget_usd <= 0:
+            fail(f"invalid workers, runs or budget for {t.name}")
+    nc = agent.get("nc", "nanocode")
+    if "/" in nc:
+        nc = str((base / nc).resolve())
     return Config(
         out=(base / raw.get("out", "out")).resolve(),
         workspace=(base / task["workspace"]).resolve(),
@@ -112,7 +136,7 @@ def load_config(path: Path) -> Config:
         unit=task.get("unit", "score"),
         goal=task["goal"],
         kit=str((base / kit).resolve()) if kit else None,
-        nc=agent.get("nc", "nanocode"),
+        nc=nc,
         model=agent["model"],
         extra=tuple(agent.get("extra_flags", [])),
         final_reads=int(raw.get("score", {}).get("final_reads", 3)),
@@ -134,7 +158,11 @@ def arm_binary(cfg: Config, arm: Arm) -> Path:
     marker = cfg.out / "build" / arm.name / "binary.json"
     if not marker.exists():
         fail(f'arm "{arm.name}" is not built; run `build` first')
-    return Path(json.loads(marker.read_text())["binary"])
+    data = json.loads(marker.read_text())
+    binary = Path(data["binary"])
+    if data["commit"] != git("rev-parse", "--verify", f"{arm.commit}^{{commit}}") or not binary.is_file() or data.get("patch_sha256") != arm.patch_id():
+        fail(f'arm "{arm.name}" build is stale or missing; run `build` first')
+    return binary
 
 
 def cmd_build(cfg: Config, _args: argparse.Namespace) -> None:
@@ -142,7 +170,8 @@ def cmd_build(cfg: Config, _args: argparse.Namespace) -> None:
         commit = git("rev-parse", "--verify", f"{arm.commit}^{{commit}}")
         build_dir = cfg.out / "build" / arm.name
         marker = build_dir / "binary.json"
-        if marker.exists() and json.loads(marker.read_text())["commit"] == commit:
+        data = json.loads(marker.read_text()) if marker.exists() else {}
+        if data.get("commit") == commit and Path(data["binary"]).is_file() and data.get("patch_sha256") == arm.patch_id():
             print(f"{arm.name}: already built at {commit[:7]}")
             continue
         src = build_dir / "src"
@@ -159,6 +188,10 @@ def cmd_build(cfg: Config, _args: argparse.Namespace) -> None:
         with tarfile.open(archive) as tar:
             tar.extractall(src, filter="data")
         archive.unlink()
+        patch_id = arm.patch_id()
+        if arm.patch:
+            subprocess.run(["patch", "-p1", "-i", str(arm.patch)], cwd=src, check=True)
+
         print(f"{arm.name}: building {commit[:7]} ...", flush=True)
         subprocess.run(["cargo", "build", "--release", "--locked"], cwd=src, check=True)
         meta = json.loads(
@@ -181,7 +214,7 @@ def cmd_build(cfg: Config, _args: argparse.Namespace) -> None:
         if len(main) != 1:
             fail(f'arm "{arm.name}": expected one runner binary, found {bins}')
         binary = src / "target" / "release" / main[0]
-        marker.write_text(json.dumps({"commit": commit, "binary": str(binary)}, indent=2))
+        marker.write_text(json.dumps({"commit": commit, "binary": str(binary), "patch_sha256": patch_id}, indent=2))
         print(f"{arm.name}: {binary}")
 
 
@@ -202,12 +235,12 @@ class Run:
 
 
 def all_runs(cfg: Config) -> list[Run]:
-    # Interleaved by repetition, so a run that is cut short still leaves the arms balanced.
+    # Rotate the first arm to balance time-of-day and ordering effects over repetitions.
     return [
-        Run(arm, tier, rep)
+        Run(cfg.arms[(rep - 1 + i) % len(cfg.arms)], tier, rep)
         for tier in cfg.tiers
         for rep in range(1, tier.runs + 1)
-        for arm in cfg.arms
+        for i in range(len(cfg.arms))
     ]
 
 
@@ -217,10 +250,33 @@ def run_command(cfg: Config, run: Run, binary: Path, workspace: Path) -> list[st
         command += ["--keep", keep]
     command += ["--eval", cfg.eval_cmd, f"--{cfg.direction}", "--unit", cfg.unit]
     command += ["--budget-usd", f"{run.tier.budget_usd:g}", "--workers", str(run.tier.workers)]
+    if run.tier.legs is not None:
+        command += ["--legs", str(run.tier.legs)]
     command += ["--yes", *cfg.extra]
     command += [flag.replace("{kit}", cfg.kit or "") for flag in run.arm.flags]
     command.append(cfg.goal)
     return command
+
+
+def saved_result(cfg: Config, run: Run) -> dict | None:
+    path = run.directory(cfg) / "result.json"
+    if not path.exists():
+        return None
+    row = json.loads(path.read_text())
+    if row["exit_code"] != 0 or not row["legs"] or not row["spent_usd"] > 0:
+        return None
+    expected = {
+        "patch_sha256": run.arm.patch_id(),
+        "commit": git("rev-parse", "--verify", f"{run.arm.commit}^{{commit}}"),
+        "model": cfg.model, "extra_flags": list(cfg.extra), "flags": list(run.arm.flags),
+        "workers": run.tier.workers, "budget_usd": run.tier.budget_usd,
+    }
+    if run.tier.legs is not None:
+        expected["leg_limit"] = run.tier.legs
+    for key, value in expected.items():
+        if row.get(key) != value:
+            fail(f"{run.tag()}: saved {key} differs or is missing; use a separate output folder")
+    return row
 
 
 def pending_runs(cfg: Config) -> tuple[list[Run], list[Run]]:
@@ -228,7 +284,7 @@ def pending_runs(cfg: Config) -> tuple[list[Run], list[Run]]:
     todo, broken = [], []
     for run in all_runs(cfg):
         directory = run.directory(cfg)
-        if (directory / "result.json").exists():
+        if saved_result(cfg, run):
             continue
         (broken if directory.exists() else todo).append(run)
     return todo, broken
@@ -243,9 +299,9 @@ def cmd_plan(cfg: Config, _args: argparse.Namespace) -> None:
         if count:
             print(
                 f"  {tier.name}: {count} runs to do x ${tier.budget_usd:g} "
-                f"= up to ${count * tier.budget_usd:,.0f}"
+                f"= ${count * tier.budget_usd:,.2f}"
             )
-    print(f"maximum spend of the runs to do: ${sum(r.tier.budget_usd for r in todo):,.0f}")
+    print(f"planned model budget: ${sum(r.tier.budget_usd for r in todo):,.2f} (not a billing limit)")
     for run in broken:
         print(f"  unfinished, skipped: {run.tag()} (delete {run.directory(cfg)} to redo it)")
 
@@ -270,10 +326,35 @@ def final_reads(cfg: Config, binary: Path, workspace: Path) -> list[float]:
     return reads
 
 
-def write_result(cfg: Config, run: Run, binary: Path, exit_code: int | None) -> dict:
+def cmd_check(cfg: Config, _args: argparse.Namespace) -> None:
+    if cfg.kit and not Path(cfg.kit).is_dir():
+        fail(f"missing kit: {cfg.kit}")
+    for arm in cfg.arms:
+        binary = arm_binary(cfg, arm)
+        with tempfile.TemporaryDirectory() as temp:
+            workspace = Path(temp) / "ws"
+            shutil.copytree(cfg.workspace, workspace, ignore=shutil.ignore_patterns(*STATE_DIR_NAMES))
+            # Never invoke the configured model, even if setup tries to infer a plan.
+            command = [str(binary), "init", "--cd", str(workspace), "--nc", "/usr/bin/false"]
+            for keep in cfg.keep:
+                command += ["--keep", keep]
+            command += ["--eval", cfg.eval_cmd, f"--{cfg.direction}", "--unit", cfg.unit, cfg.goal]
+            subprocess.run(command, check=True, stdout=subprocess.DEVNULL)
+            status = read_status(binary, workspace)
+            reads = final_reads(cfg, binary, workspace)
+            print(f"{arm.name}: starter {status['baseline_score']:g}, best reads {reads}", flush=True)
+
+
+def write_result(cfg: Config, run: Run, binary: Path, exit_code: int, elapsed: float) -> dict:
     directory = run.directory(cfg)
     workspace = directory / "ws"
     status = read_status(binary, workspace)
+    if exit_code or not status["completed_legs"] or not float(status["total_spent_usd"]) > 0:
+        raise ValueError("failed run, no completed legs or no model spend")
+    state = next(workspace / name for name in STATE_DIR_NAMES if (workspace / name).is_dir())
+    history = state / "history.jsonl"
+    events = [json.loads(line) for line in history.read_text().splitlines()] if history.exists() else []
+    checks = [e["verifier"] for e in events if e.get("verifier")]
     reads = final_reads(cfg, binary, workspace)
     result = {
         "arm": run.arm.name,
@@ -283,9 +364,19 @@ def write_result(cfg: Config, run: Run, binary: Path, exit_code: int | None) -> 
         "budget_usd": run.tier.budget_usd,
         "commit": json.loads((cfg.out / "build" / run.arm.name / "binary.json").read_text())["commit"],
         "flags": list(run.arm.flags),
+        "patch_sha256": run.arm.patch_id(),
+        "model": cfg.model,
+        "extra_flags": list(cfg.extra),
+        "elapsed_seconds": elapsed,
+        "merge_legs": sum(bool(leg.get("merge_parent")) for leg in status["completed_legs"]),
+        "verifier_decisions": len(checks),
+        "verifier_kills": sum(c["verdict"] == "kill" for c in checks),
+        "verifier_errors": sum(bool(c.get("error")) for c in checks),
+        "verifier_usd": sum(float(c["cost_usd"]) for c in checks),
         "exit_code": exit_code,
         "spent_usd": float(status["total_spent_usd"]),
         "legs": len(status["completed_legs"]),
+        "leg_limit": run.tier.legs,
         "evals_used": status.get("evals_used"),
         "baseline_score": status.get("baseline_score"),
         "recorded_score": status["incumbent_score"],
@@ -307,14 +398,18 @@ def execute(cfg: Config, run: Run) -> str:
     command = run_command(cfg, run, binary, workspace)
     (directory / "command.txt").write_text(shlex.join(command) + "\n")
     with (directory / "run.log").open("wb") as log:
+        start = time.monotonic()
         code = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT).returncode
+    elapsed = time.monotonic() - start
+    if code:
+        fail(f"{run.tag()}: exit {code}, see {directory / 'run.log'}")
     try:
-        result = write_result(cfg, run, binary, code)
+        result = write_result(cfg, run, binary, code, elapsed)
     except (subprocess.CalledProcessError, KeyError, ValueError) as err:
-        return f"{run.tag()}: exit {code}, no result ({err}); see {directory / 'run.log'}"
+        fail(f"{run.tag()}: no result ({err}); see {directory / 'run.log'}")
     return (
         f"{run.tag()}: exit {code}, final {result['final_score']:g} {cfg.unit}, "
-        f"${result['spent_usd']:.2f} spent, {result['legs']} legs"
+        f"${result['spent_usd']:.4f} estimated model use, {result['legs']} legs"
     )
 
 
@@ -327,20 +422,30 @@ def cmd_run(cfg: Config, args: argparse.Namespace) -> None:
     if not todo:
         print("nothing to run")
         return
+    if getattr(args, "rep", None) is not None:
+        todo = [run for run in todo if run.rep == args.rep]
+        if not todo:
+            fail("no pending trials for this repetition")
     if args.dry_run:
         for run in todo:
             binary = arm_binary(cfg, run.arm)
             print(shlex.join(run_command(cfg, run, binary, run.directory(cfg) / "ws")))
         return
     ceiling = sum(run.tier.budget_usd for run in todo)
-    if args.max_spend is None or args.max_spend < ceiling:
+    if args.max_spend is None or not math.isfinite(args.max_spend) or args.max_spend < ceiling:
         fail(
-            f"{len(todo)} runs can spend up to ${ceiling:,.0f}; "
+            f"{len(todo)} runs have a planned budget of ${ceiling:,.2f}; "
             f"pass --max-spend {ceiling:g} (or more) to start them"
         )
     for arm in cfg.arms:
         arm_binary(cfg, arm)
-    print(f"starting {len(todo)} runs, up to ${ceiling:,.0f}", flush=True)
+    if not shutil.which(cfg.nc):
+        fail(f"{cfg.nc} not found on PATH")
+    print(f"starting {len(todo)} runs, planned budget ${ceiling:,.2f}", flush=True)
+    if args.parallel == 1:
+        for run in todo:
+            print(execute(cfg, run), flush=True)
+        return
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.parallel) as pool:
         for line in pool.map(lambda run: execute(cfg, run), todo):
             print(line, flush=True)
@@ -351,9 +456,10 @@ def cmd_score(cfg: Config, _args: argparse.Namespace) -> None:
         directory = run.directory(cfg)
         if not (directory / "ws").is_dir():
             continue
-        previous = directory / "result.json"
-        code = json.loads(previous.read_text())["exit_code"] if previous.exists() else None
-        result = write_result(cfg, run, arm_binary(cfg, run.arm), code)
+        prior = saved_result(cfg, run)
+        if not prior:
+            continue
+        result = write_result(cfg, run, arm_binary(cfg, run.arm), 0, prior.get("elapsed_seconds"))
         print(f"{run.tag()}: final {result['final_score']:g} from reads {result['final_reads']}")
 
 
@@ -363,9 +469,9 @@ def cmd_score(cfg: Config, _args: argparse.Namespace) -> None:
 def collect(cfg: Config) -> list[dict]:
     rows = []
     for run in all_runs(cfg):
-        path = run.directory(cfg) / "result.json"
-        if path.exists():
-            rows.append(json.loads(path.read_text()))
+        row = saved_result(cfg, run)
+        if row:
+            rows.append(row)
     return rows
 
 
@@ -406,6 +512,8 @@ def cmd_plot(cfg: Config, _args: argparse.Namespace) -> None:
         fields = [
             "arm", "tier", "rep", "workers", "budget_usd", "spent_usd", "legs", "evals_used",
             "baseline_score", "recorded_score", "final_score", "exit_code", "commit",
+            "model", "elapsed_seconds", "merge_legs", "verifier_decisions", "verifier_kills",
+            "verifier_errors", "verifier_usd",
         ]
         writer = csv.DictWriter(handle, fieldnames=fields, extrasaction="ignore")
         writer.writeheader()
@@ -415,7 +523,7 @@ def cmd_plot(cfg: Config, _args: argparse.Namespace) -> None:
         print(
             f"{line['label']:<28} {line['tier']:<10} n={line['runs']:<3} "
             f"median {line['median_score']:g} {cfg.unit}, best {line['best_score']:g}, "
-            f"median spend ${line['median_spent_usd']:.0f}"
+            f"median spend ${line['median_spent_usd']:.2f}"
         )
 
     import matplotlib
@@ -444,19 +552,15 @@ def cmd_plot(cfg: Config, _args: argparse.Namespace) -> None:
             color=color, linewidth=2, marker=marker, markersize=8,
             markeredgecolor="white", markeredgewidth=1.5, label=arm.label, zorder=3,
         )
-        for p in points:
-            ax.annotate(
-                f"{p['tier']}: {p['median_score']:g} (n={p['runs']})",
-                (p["median_spent_usd"], p["median_score"]),
-                textcoords="offset points", xytext=(8, 8), fontsize=8, color=TEXT,
-            )
     ax.set_xscale("log")
-    ax.xaxis.set_major_formatter(FuncFormatter(lambda value, _pos: f"${value:,.0f}"))
+    ax.set_xticks(sorted({statistics.median(r["spent_usd"] for r in rows if r["tier"] == tier)
+                          for tier in {r["tier"] for r in rows}}))
+    ax.xaxis.set_major_formatter(FuncFormatter(lambda value, _pos: f"${value:.3g}"))
     ax.xaxis.set_minor_formatter(NullFormatter())
     if cfg.direction == "min":
         ax.invert_yaxis()
     better = "lower" if cfg.direction == "min" else "higher"
-    ax.set_xlabel("Median model spend per run (USD, log scale)", color=MUTED)
+    ax.set_xlabel("Runner-estimated model spend per run (USD, log scale)", color=MUTED)
     ax.set_ylabel(f"Median final {cfg.unit} ({better} is better)", color=MUTED)
     ax.set_title(
         f"Final {cfg.unit} against spend, by build",
@@ -486,18 +590,25 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="command", required=True)
     for name, handler in [
-        ("build", cmd_build), ("plan", cmd_plan), ("run", cmd_run),
+        ("build", cmd_build), ("check", cmd_check), ("plan", cmd_plan), ("run", cmd_run),
         ("score", cmd_score), ("plot", cmd_plot),
     ]:
         command = sub.add_parser(name)
         command.add_argument("config", type=Path)
+        if name in ("plan", "run"):
+            command.add_argument("--tier", help="select one budget tier")
         command.set_defaults(handler=handler)
         if name == "run":
             command.add_argument("--max-spend", type=float, metavar="USD")
+            command.add_argument("--rep", type=int, help="run only the given repetition")
             command.add_argument("--parallel", type=int, default=1, metavar="N")
             command.add_argument("--dry-run", action="store_true")
     args = parser.parse_args()
     cfg = load_config(args.config)
+    if getattr(args, "tier", None):
+        cfg = replace(cfg, tiers=tuple(t for t in cfg.tiers if t.name == args.tier))
+        if not cfg.tiers:
+            fail(f"unknown tier: {args.tier}")
     cfg.out.mkdir(parents=True, exist_ok=True)
     os.environ.setdefault("CARGO_TERM_COLOR", "never")
     args.handler(cfg, args)

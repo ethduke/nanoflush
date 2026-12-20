@@ -1,54 +1,59 @@
-# The real comparison: Anthropic's VLIW SIMD challenge, tiers as in the published nanoclimb chart.
-# NOT READY TO RUN: the three lines marked TODO need things that are not on this machine.
-#   python3 experiments/run_arms.py plan experiments/arms.vliw.toml
-# Pilot as written: 15 solo runs of at most $80 = at most $1,200.
-
-out = "out/vliw"
+# Model-equivalent USD targets, not subscription charges. See README.md before running.
+out = "out/vliw-luna"
 
 [task]
-workspace = "/TODO/path/to/original_performance_takehome"   # TODO: a clean checkout of the task
+workspace = "out/vliw-task"
 keep = ["perf_takehome.py"]
-eval = "python3 eval_official.py"   # TODO: a command in that checkout that prints the cycle count
+eval = "python3 -B eval_vliw.py"
 direction = "min"
 unit = "cycles"
-goal = "Minimize VLIW SIMD clock cycles in perf_takehome.py"
-kit = "/TODO/path/to/vliw-kit"      # TODO: your curated Fork-and-Flush kit for this task
+goal = "Minimize VLIW SIMD clock cycles in perf_takehome.py. Work locally only, without network, external services or installations. Leave all tests, evaluator and simulator unchanged. Verify a first improvement early with nanoclimb-eval."
+kit = "kits/vliw"
 
 [agent]
-nc = "nanocode"
-model = "claude-opus-5-5"
-extra_flags = []
+nc = "./subscription_nanocode.py"
+model = "gpt-6-luna"
+extra_flags = ["--thinking", "medium", "--leg-usd", "1.25", "--code-mode", "--nc-arg", "--no-tempo-tools"]
 
 [score]
-final_reads = 1                  # the evaluator is deterministic
+final_reads = 1    # each read checks eight fresh inputs
 
 [[tier]]
-name = "solo"
+name = "solo-1"
 workers = 1
-budget_usd = 80
-runs = 5
+budget_usd = 1
+legs = 1
+runs = 3
 
 [[tier]]
-name = "4-agent"
-workers = 4
-budget_usd = 400
-runs = 0                         # switch on once the solo tier shows a gap
+name = "solo-3"
+workers = 1
+budget_usd = 3
+legs = 3
+runs = 3
+
+[[tier]]
+name = "2-agent"
+workers = 2
+budget_usd = 3
+legs = 3
+runs = 0
 
 [[arm]]
 name = "nanoclimb"
 label = "nanoclimb (base we forked from)"
 commit = "bd6ecb1"
-flags = []
+flags = ["--leg-timeout", "120"]
 
 [[arm]]
 name = "before-review"
-label = "nanoflush before the review"
+label = "nanoflush RC0"
 commit = "fac7552"
 # Bar 0: the evaluator is deterministic, and the presets' 1% would refuse a step like 880 -> 873.
-flags = ["--method", "fork-and-flush,swarm-evolve", "--kit", "{kit}", "--promote-bar", "0"]
+flags = ["--method", "fork-and-flush,swarm-evolve", "--kit", "{kit}", "--promote-bar", "0", "--evals-per-leg", "8", "--leg-minutes", "2"]
 
 [[arm]]
 name = "after-review"
-label = "nanoflush after the review"
-commit = "233403b"
-flags = ["--method", "fork-and-flush,swarm-evolve", "--kit", "{kit}", "--promote-bar", "0", "--noise-reads", "5"]
+label = "nanoflush RC1"
+commit = "e3c26ca"
+flags = ["--method", "fork-and-flush,swarm-evolve", "--kit", "{kit}", "--promote-bar", "0", "--evals-per-leg", "8", "--leg-minutes", "2"]

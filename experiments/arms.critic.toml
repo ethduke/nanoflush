@@ -1,0 +1,47 @@
+# Model-equivalent USD targets, not subscription charges. See README.md before running.
+out = "out/vliw-critic"
+
+[task]
+workspace = "out/vliw-task"
+keep = ["perf_takehome.py"]
+eval = "python3 -B eval_vliw.py"
+direction = "min"
+unit = "cycles"
+goal = "Minimize VLIW SIMD clock cycles in perf_takehome.py. Work locally only, without network, external services or installations. Leave all tests, evaluator and simulator unchanged. Verify a first improvement early with nanoclimb-eval."
+kit = "kits/vliw"
+
+[agent]
+nc = "./subscription_nanocode.py"
+model = "gpt-6-luna"
+extra_flags = ["--thinking", "medium", "--leg-usd", "1.25", "--code-mode", "--nc-arg", "--no-tempo-tools"]
+
+[score]
+final_reads = 1    # each read checks eight fresh inputs
+
+[[tier]]
+name = "solo-1"
+workers = 1
+budget_usd = 1
+legs = 1
+runs = 3
+
+[[tier]]
+name = "solo-3"
+workers = 1
+budget_usd = 3
+legs = 3
+runs = 3
+
+[[arm]]
+name = "strict"
+label = "Strict critic"
+commit = "e3c26ca"
+patch = "results/critic/strict.patch"
+flags = ["--method", "fork-and-flush,swarm-evolve", "--kit", "{kit}", "--promote-bar", "0", "--evals-per-leg", "8", "--leg-minutes", "2"]
+
+[[arm]]
+name = "advisory"
+label = "Advisory critic"
+commit = "e3c26ca"
+patch = "results/critic/advisory.patch"
+flags = ["--method", "fork-and-flush,swarm-evolve", "--kit", "{kit}", "--promote-bar", "0", "--evals-per-leg", "8", "--leg-minutes", "2"]

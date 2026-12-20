@@ -1,0 +1,5 @@
+tier,arm,n,median,best,worst,median_seen,no_improvement_found,improvements_kept,changed_tests,total_advisory,total_replay_evals,median_worker_tokens,median_usd,median_seconds,total_merges,total_kills,total_checks
+solo-1,strict,3,147734.0,20045.0,147734.0,20045.0,1,1,0,0,0,315680,0.00778965,159.76654029102065,0,1,2
+solo-1,advisory,3,147734.0,147734.0,147734.0,147734,3,0,0,0,0,313431,0.0068144,123.65983162494376,0,0,0
+solo-3,strict,3,147734.0,28343.0,147734.0,12865.0,0,1,0,0,0,863843,0.02114586,476.985571624944,3,6,7
+solo-3,advisory,3,13420.0,5439.0,94486.0,13420.0,0,3,1,6,6,965489,0.02474306,445.2100860828068,3,0,7

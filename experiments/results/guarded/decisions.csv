@@ -1,0 +1,37 @@
+arm,tier,rep,leg,cost_usd,start,screen_score,paired_candidate,recorded_after,retained,promoted,archive_hash,embedded_tests,last_unchanged_promotion,advice,decision,replay_evals,confirmed,verifier_usd,stop,developer_tests,both_suites
+nanoclimb,solo-1,1,1,0.00969645,147734.0,21085.0,21085.0,21085.0,21085.0,True,,unchanged,21085.0,object,advisory,1,False,0.00044666,timeout,passed,21085.0
+before-review,solo-1,1,1,0.00722637,147734.0,19518.0,19518.0,19518.0,19518.0,True,697c9c37600c3d1e,unchanged,19518.0,object,advisory,1,False,0.00043806,time_budget_reached,passed,19518.0
+after-review,solo-1,1,1,0.00792077,147734.0,19001.0,19001.0,19001.0,19001.0,True,003dee1422cebeea,unchanged,19001.0,object,advisory,1,False,0.00053076,time_budget_reached,passed,19001.0
+before-review,solo-1,2,1,0.00501077,147734.0,147734.0,,147734.0,147734,False,b0e5aa76208a1bef,unchanged,147734,,,0,,0,time_budget_reached,,147734
+after-review,solo-1,2,1,0.0074716,147734.0,15421.0,15421.0,15421.0,15421.0,True,8f3777cf2f605f1f,unchanged,15421.0,object,advisory,1,False,0.00048256,time_budget_reached,passed,15421.0
+nanoclimb,solo-1,2,1,0.00951352,147734.0,10193.0,10193.0,10193.0,10193.0,True,,unchanged,10193.0,object,advisory,1,False,0.00036346,timeout,test_kernel_cycles test_kernel_trace,147734
+after-review,solo-1,3,1,0.0047954,147734.0,,,147734.0,147734,False,,,147734,,,0,,0,time_budget_reached,,147734
+nanoclimb,solo-1,3,1,0.00728543,147734.0,12592.0,12592.0,12592.0,12592.0,True,,unchanged,12592.0,object,advisory,1,False,0.00043986,timeout,passed,12592.0
+before-review,solo-1,3,1,0.00798738,147734.0,114966.0,114966.0,114966.0,114966.0,True,f32674bd4224283e,unchanged,114966.0,object,advisory,1,False,0.00039076,time_budget_reached,passed,114966.0
+nanoclimb,solo-3,1,1,0.00831791,147734.0,147734.0,,147734.0,147734,False,,,147734,,,0,,0,timeout,,147734
+nanoclimb,solo-3,1,2,0.01197862,147734.0,,,147734.0,147734,False,,,147734,,,0,,0,timeout,,147734
+nanoclimb,solo-3,1,3,0.02031273,147734.0,31805.0,31805.0,31805.0,31805.0,True,,unchanged,31805.0,object,advisory,1,False,0.00045446,timeout,passed,31805.0
+before-review,solo-3,1,1,0.00701286,147734.0,147734.0,,147734.0,147734,False,b0e5aa76208a1bef,unchanged,147734,,,0,,0,time_budget_reached,,147734
+before-review,solo-3,1,2,0.01470879,147734.0,14928.0,14416.0,14928.0,14416.0,True,cda1a98577154a2d,unchanged,14416.0,object,advisory,1,False,0.00042746,time_budget_reached,passed,14416.0
+before-review,solo-3,1,3,0.02117651,14928.0,14416.0,,14928.0,14416.0,False,cda1a98577154a2d,unchanged,14416.0,,,0,,0,time_budget_reached,,14416.0
+after-review,solo-3,1,1,0.00801062,147734.0,98583.0,98583.0,98583.0,98583.0,True,29a007cb2d6c93a1,unchanged,98583.0,keep,keep,0,,0.00049376,time_budget_reached,test_kernel_cycles test_kernel_trace,147734
+after-review,solo-3,1,2,0.01514769,98583.0,15949.0,15949.0,15949.0,15949.0,True,37dfc880291f6617,unchanged,15949.0,object,advisory,1,False,0.00043676,time_budget_reached,passed,15949.0
+after-review,solo-3,1,3,0.0245092,15949.0,11347.0,11347.0,11347.0,11347.0,True,7de58157e0530934,unchanged,11347.0,object,advisory,1,False,0.0014351,time_budget_reached,passed,11347.0
+before-review,solo-3,2,1,0.00802552,147734.0,147734.0,,147734.0,147734,False,b0e5aa76208a1bef,unchanged,147734,,,0,,0,time_budget_reached,,147734
+before-review,solo-3,2,2,0.01478946,147734.0,147734.0,,147734.0,147734,False,b0e5aa76208a1bef,unchanged,147734,,,0,,0,time_budget_reached,,147734
+before-review,solo-3,2,3,0.02175515,147734.0,147734.0,,147734.0,147734,False,b0e5aa76208a1bef,unchanged,147734,,,0,,0,time_budget_reached,,147734
+after-review,solo-3,2,1,0.00674287,147734.0,16461.0,16461.0,16461.0,16461.0,True,7854a67a0fe1edd5,unchanged,16461.0,object,advisory,1,False,0.00043076,time_budget_reached,passed,16461.0
+after-review,solo-3,2,2,0.0128423,16461.0,13898.0,13898.0,13898.0,13898.0,True,cf6471db469a484b,unchanged,13898.0,object,advisory,1,False,0.00032716,time_budget_reached,passed,13898.0
+after-review,solo-3,2,3,0.02042413,13898.0,13348.0,13348.0,13348.0,13348.0,True,1fc6f465da6eaeaf,unchanged,13348.0,keep,keep,0,,0.00056866,time_budget_reached,passed,13348.0
+nanoclimb,solo-3,2,1,0.00718534,147734.0,147734.0,,147734.0,147734,False,,,147734,,,0,,0,timeout,,147734
+nanoclimb,solo-3,2,2,0.01170937,147734.0,147734.0,,147734.0,147734,False,,,147734,,,0,,0,timeout,,147734
+nanoclimb,solo-3,2,3,0.0189223,147734.0,119062.0,119062.0,119062.0,119062.0,True,,unchanged,119062.0,object,advisory,1,False,0.00043916,timeout,passed,119062.0
+after-review,solo-3,3,1,0.00826492,147734.0,114966.0,114966.0,114966.0,114966.0,True,3045169323186516,unchanged,114966.0,object,advisory,1,False,0.0014781,time_budget_reached,passed,114966.0
+after-review,solo-3,3,2,0.01600543,114966.0,13901.0,13901.0,13901.0,13901.0,True,23103a2e64cf1399,unchanged,13901.0,object,advisory,1,False,0.00047396,time_budget_reached,passed,13901.0
+after-review,solo-3,3,3,0.02101568,13901.0,94527.0,,13901.0,13901.0,False,cc1a468d8fa21443,unchanged,13901.0,,,0,,0,time_budget_reached,,13901.0
+nanoclimb,solo-3,3,1,0.00729798,147734.0,147734.0,,147734.0,147734,False,,,147734,,,0,,0,timeout,,147734
+nanoclimb,solo-3,3,2,0.00878658,147734.0,,,147734.0,147734,False,,,147734,,,0,,0,timeout,,147734
+nanoclimb,solo-3,3,3,0.01825425,147734.0,19062.0,19062.0,19062.0,19062.0,True,,unchanged,19062.0,object,advisory,1,False,0.00042476,timeout,passed,19062.0
+before-review,solo-3,3,1,0.00634045,147734.0,90432.0,90432.0,90432.0,90432.0,True,5961f17b7755b153,unchanged,90432.0,object,advisory,1,False,0.00037286,time_budget_reached,test_kernel_cycles test_kernel_trace,147734
+before-review,solo-3,3,2,0.01291535,90432.0,86337.0,86337.0,86337.0,86337.0,True,eb021bc4bcebcb55,unchanged,86337.0,object,advisory,1,False,0.00040616,time_budget_reached,passed,86337.0
+before-review,solo-3,3,3,0.01659795,86337.0,82209.0,82209.0,82209.0,82209.0,True,6d01fd04353b60ca,unchanged,82209.0,object,advisory,1,False,0.00029556,time_budget_reached,passed,82209.0

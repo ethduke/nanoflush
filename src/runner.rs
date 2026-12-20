@@ -148,8 +148,7 @@ pub struct PairedGateEvent {
     pub pairs: Vec<PairedRead>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mean_gain_pct: Option<f64>,
-    /// The final decision: the paired reads cleared the bar and, with `--verifier`, the verifier
-    /// answered "keep".
+    /// The paired reads passed and no evaluator failure was reproduced.
     pub passed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -295,8 +294,7 @@ pub(crate) struct SwarmRules {
     /// `--merge-every M`: every `M`-th leg also receives a second parent from the archive, built
     /// on a different mechanism than its seed, and is asked to recombine the two.
     pub(crate) merge_every: Option<u32>,
-    /// `--verifier`: a candidate that passed the paired gate also needs an explicit "keep" from
-    /// an adversarial model call.
+    /// Ask the critic for objections and replay them with the configured evaluator.
     pub(crate) verifier: bool,
 }
 
@@ -2152,6 +2150,8 @@ fn run_paired_gate(
     let reads_passed = mean_gain_pct.is_some_and(|mean| mean > 0.0 && mean >= gate.bar_pct);
     let verifier = (opts.swarm.verifier && reads_passed).then(|| {
         run_verifier(&VerifierRequest {
+            meter: &opts.eval_meter,
+            base: &opts.state_dir.join("base"),
             nc_bin: opts.nc_bin,
             scratch_parent: &opts.state_dir.join("scratch"),
             plan,
@@ -2199,8 +2199,12 @@ fn run_paired_gate(
         (None, None) => "reads incomplete".to_owned(),
     };
     let verifier_note = event.verifier.as_ref().map_or_else(String::new, |verdict| {
+        let evidence = verdict
+            .replay
+            .as_ref()
+            .map_or_else(String::new, |r| format!(" · replay {}", r.detail.trim()));
         format!(
-            " · verifier {} ({})",
+            " · verifier {} ({}){evidence}",
             verdict.verdict.to_uppercase(),
             verdict.error.as_deref().unwrap_or(&verdict.reason)
         )
