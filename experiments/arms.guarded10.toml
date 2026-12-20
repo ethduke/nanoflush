@@ -1,0 +1,49 @@
+# Model-equivalent USD targets, not subscription charges. See README.md before running.
+out = "out/vliw-guarded10"
+
+[task]
+workspace = "out/vliw-guarded-task"
+keep = ["perf_takehome.py"]
+eval = "python3 -B eval_vliw.py"
+direction = "min"
+unit = "cycles"
+goal = "Minimize VLIW SIMD clock cycles in perf_takehome.py. Work locally only, without network, external services or installations. Leave all tests, evaluator and simulator unchanged. Preserve the original imports and everything from BASELINE through the end of perf_takehome.py verbatim. Optimize KernelBuilder. Verify a first improvement early with nanoclimb-eval."
+kit = "kits/vliw"
+
+[agent]
+nc = "./subscription_nanocode.py"
+model = "gpt-6-luna"
+extra_flags = ["--thinking", "medium", "--leg-usd", "1.25", "--code-mode", "--nc-arg", "--no-tempo-tools"]
+
+[score]
+final_reads = 1    # each read checks eight fresh inputs
+
+# Ten independent three-session trials per build. No reuse of pilot runs.
+[[tier]]
+name = "solo-3"
+workers = 1
+budget_usd = 3
+legs = 3
+runs = 10
+
+[[arm]]
+name = "nanoclimb"
+label = "NanoClimb + advisory"
+commit = "bd6ecb1"
+patch = "out/guarded-patches/nanoclimb.patch"
+flags = ["--leg-timeout", "120"]
+
+[[arm]]
+name = "before-review"
+label = "nanoflush RC0 + advisory"
+commit = "fac7552"
+patch = "out/guarded-patches/before-review.patch"
+# Bar 0: the evaluator is deterministic, and the presets' 1% would refuse a step like 880 -> 873.
+flags = ["--method", "fork-and-flush,swarm-evolve", "--kit", "{kit}", "--promote-bar", "0", "--evals-per-leg", "8", "--leg-minutes", "2"]
+
+[[arm]]
+name = "after-review"
+label = "nanoflush RC1 + advisory"
+commit = "e3c26ca"
+patch = "results/critic/advisory.patch"
+flags = ["--method", "fork-and-flush,swarm-evolve", "--kit", "{kit}", "--promote-bar", "0", "--evals-per-leg", "8", "--leg-minutes", "2"]
