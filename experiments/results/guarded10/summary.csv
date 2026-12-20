@@ -1,0 +1,4 @@
+tier,arm,n,median,best,worst,median_seen,no_improvement_found,improvements_kept,changed_tests,total_advisory,total_replay_evals,median_worker_tokens,median_usd,median_seconds,total_merges,total_kills,total_checks,both_suites_median,developer_tests_passed,total_objections,total_usd
+solo-3,nanoclimb,10,15144.0,11853.0,110871.0,15144.0,0,10,0,22,22,911438.5,0.0247806,439.4579910625471,0,0,24,15144.0,9,22,0.23916322
+solo-3,before-review,10,14157.5,2245.0,147734.0,14157.5,1,9,0,16,16,760744.0,0.01784666,408.7946862913668,8,0,18,14157.5,10,16,0.17969745
+solo-3,after-review,10,15151.5,11913.0,147734.0,15151.5,1,9,0,17,17,831441.0,0.021109045,423.5971566243097,9,0,22,15151.5,10,17,0.21198253

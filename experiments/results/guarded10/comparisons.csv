@@ -1,0 +1,7 @@
+metric,reference,rc1_wins,ties,rc1_losses,median_reduction_pct,median_paired_cycles_saved,sign_p,holm_p
+final_score,nanoclimb,4,0,6,-0.04952,-2006.0,0.75390625,1.0
+final_score,before-review,4,1,5,-7.02101,-19.5,1.0,1.0
+both_suites,nanoclimb,4,0,6,-0.04952,-2006.0,,
+both_suites,before-review,4,1,5,-7.02101,-19.5,,
+equal_usage,nanoclimb,4,0,6,52.15733,-13893.5,,
+equal_usage,before-review,3,1,6,-99.83102,-9087.5,,

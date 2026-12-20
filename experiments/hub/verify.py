@@ -9,7 +9,9 @@ from statistics import median, stdev
 ROOT = Path(__file__).resolve().parent
 START = 147734
 ARMS = ("nanoclimb", "before-review", "after-review")
-TIERS = ("solo-1", "solo-3")
+IS_REPLICATION = (ROOT / "data/distribution.csv").is_file()
+TIERS = ("solo-3",) if IS_REPLICATION else ("solo-1", "solo-3")
+REPS = range(1, 11 if IS_REPLICATION else 4)
 
 
 def check(condition, context):
@@ -52,7 +54,7 @@ def verify_curves(rows, events, metric, filename):
             for arm in ARMS:
                 scores = [min([START] + [e[metric] for e in eligible
                           if key(e) == (arm, tier, rep) and e["cost_usd"] <= usd])
-                          for rep in (1, 2, 3)]
+                          for rep in REPS]
                 expected.append(dict(tier=tier, arm=arm, usd=usd, median=median(scores),
                                      best=min(scores), worst=max(scores), n=len(scores)))
     check(actual == expected, filename)
@@ -69,11 +71,19 @@ def verify_consistency(rows, steps):
         sessions = [median(d["retained"] for d in steps if d["tier"] == "solo-3"
                            and d["arm"] == arm and d["leg"] == leg) for leg in (1, 2, 3)]
         check(sessions[-1] == median(finals), arm + "/session median")
-        print(group[0]["build"], "session medians", [int(v) for v in sessions],
+        print(group[0]["build"], "session medians", sessions,
               f"sample SD {stdev(finals):,.0f} cycles")
     base, rc1 = scores["nanoclimb"], scores["after-review"]
     reduction = 100 * (1 - median(rc1) / median(base))
-    check(round(reduction) == 58 and max(rc1) < min(base), "three-session comparison")
+    if IS_REPLICATION:
+        from replication import analyze
+        results = analyze(rows, steps)
+        for name, table in zip(("distribution","comparisons","equal_usage"), results):
+            check(read(name) == table, name)
+        for comparison in results[1][:2]:
+            print(comparison)
+    else:
+        check(round(reduction) == 58 and max(rc1) < min(base), "pilot comparison")
     print(f"RC1 median reduction {reduction:.2f}%, slowest RC1 {max(rc1):,.0f}, "
           f"fastest NanoClimb {min(base):,.0f} cycles")
 
@@ -89,7 +99,7 @@ def verify():
     for name, record in checks.items():
         check(record["matched"] == "True" and record["score"] == record["fresh"]
               and record["sha256"] == dev[name]["sha256"] and record["embedded_tests"] == "unchanged", name)
-    ids = set(product(ARMS, TIERS, (1, 2, 3)))
+    ids = set(product(ARMS, TIERS, REPS))
     check(len(rows) == len(ids) and set(map(key, rows)) == ids, "trial grid")
     for table in (observations, steps, calls):
         check(all(key(r) in ids for r in table), "unknown trial")
@@ -136,14 +146,14 @@ def verify():
         check(trial["final_score"] == retained == checks[final]["fresh"], final)
         check(trial["both_suites"] == both and trial["developer_tests"] == dev[final]["developer_tests"], final)
     summary = read("summary")
-    check(len(summary) == 6 and len(read("usage")) == 3, "aggregate tables")
+    check(len(summary) == len(TIERS) * len(ARMS) and len(read("usage")) == len(ARMS), "aggregate tables")
     for item in summary:
         group_rows = [r for r in rows if (r["arm"], r["tier"]) == (item["arm"], item["tier"])]
-        check(len(group_rows) == item["n"] == 3, "group size")
+        check(len(group_rows) == item["n"] == len(REPS), "group size")
         for field, source in (("median", "final_score"), ("both_suites_median", "both_suites"),
                               ("median_usd", "spent_usd"), ("median_seen", "best_seen")):
             check(item[field] == median(r[source] for r in group_rows), field)
-        print(item["tier"], item["arm"], int(item["median"]), "cycles,", f'{100*item["median_usd"]:.3f} cents')
+        print(item["tier"], item["arm"], item["median"], "cycles,", f'{100*item["median_usd"]:.3f} cents')
     for line in read("usage"):
         for field in line.keys() - {"arm", "trials"}:
             check(round(sum(r[field] for r in rows if r["arm"] == line["arm"]), 9) == line[field], field)
@@ -164,6 +174,10 @@ if __name__ == "__main__":
     if args.plots:
         import plots
         args.plots.mkdir(parents=True, exist_ok=True)
-        plots.draw(args.plots, trials, medians, read("curves"))
-        plots.draw_trials(args.plots, trials)
+        if IS_REPLICATION:
+            from replication import draw_replication
+            draw_replication(args.plots, trials, decisions, read("curves"), plots)
+        else:
+            plots.draw(args.plots, trials, medians, read("curves"))
+            plots.draw_trials(args.plots, trials)
         plots.draw_matched(args.plots, decisions, trials)

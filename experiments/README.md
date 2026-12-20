@@ -322,3 +322,42 @@ The runner does not provide these. During this batch the Codex host
 sampled the account limits before each group, every minute during
 execution, and on completion. Only aggregate usage from the runner
 enters the score plots. Keep raw model logs and solutions local.
+
+## VLIW replication with ten trials per build
+
+The [replication protocol](results/guarded10/PLAN.md) defines the primary score.
+This [configuration](arms.guarded10.toml) uses the same model, builds and tests as the pilot.
+It starts ten new groups. Each group has one three-session trial per build.
+The new analysis excludes all pilot trials.
+
+Prepare the task and the metered client as for the pilot. Check the builds without model calls.
+
+```sh
+cfg=experiments/arms.guarded10.toml
+python3 -B experiments/prepare_guarded.py
+python3 -B experiments/run_arms.py build "$cfg"
+python3 -B experiments/run_arms.py check "$cfg"
+python3 -B experiments/run_arms.py plan "$cfg"
+python3 -B experiments/run_arms.py run "$cfg" --dry-run
+```
+
+A live run uses model quota. The command below starts one group.
+Check the account limits before each group. Use a different repetition number from 1 to 10 for each group.
+
+```sh
+python3 -B experiments/run_arms.py run "$cfg" --tier solo-3 --rep 1 --parallel 3 --max-spend 9
+```
+
+After all ten groups finish, check the saved programs and make the plots.
+
+```sh
+python3 -B experiments/guarded_report.py "$cfg"
+```
+
+The [analysis code](replication.py) pairs results by group number.
+It checks for incomplete trials and duplicate sessions.
+The two-sided sign tests exclude ties. The Holm correction covers both primary comparisons.
+The middle 50% uses the inclusive quartiles in the Python statistics library.
+
+The offline verification script in the separate replication dataset checks the published tables.
+It also makes the plots without model calls. The client logs, account snapshots and programs stay local.

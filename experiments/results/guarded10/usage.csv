@@ -1,0 +1,4 @@
+arm,trials,legs,worker_calls,worker_calls_unfinished,worker_calls_failed,input_tokens,cached_tokens,output_tokens,worker_usd,referee_usd,hint_or_other_usd,verifier_usd,spent_usd,verifier_decisions,objections,replay_evals,verifier_errors,verifier_kills
+nanoclimb,10,30,489,27,0,9302863,8862375,138872,0.20210855,0.02280316,0.0040921,0.01015941,0.23916322,24,22,22,0,0
+before-review,10,30,380,22,0,7184184,6805034,131820,0.17187534,0,0.0,0.00782211,0.17969745,18,16,16,0,0
+after-review,10,30,454,25,0,8825980,8380048,143458,0.20012268,0,0.0,0.01185985,0.21198253,22,17,17,0,0

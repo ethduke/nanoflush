@@ -121,8 +121,8 @@ def report(cfg):
     if not rows:
         raise ValueError("No completed trials")
     ids = {tag(r) for r in rows}
-    steps = [d for d in ledger(cfg) if tag(d) in ids]
     validate(cfg)
+    steps = [d for d in ledger(cfg) if tag(d) in ids]
     out = cfg.out
     attach_checks(rows, steps, read_csv(out / "developer_checks.csv"), read_csv(out / "validation.csv"))
     summary = list(summarize(rows))
@@ -152,8 +152,15 @@ def report(cfg):
     write_csv(out / "curves.csv", series)
     for score in ("retained", "both_suites"):
         write_csv(out / f"{score}_curves.csv", [p for t in TIERS for p in curves(rows, steps, t, score)])
-    draw(out, rows, summary, series)
-    draw_trials(out, rows)
+    if len(cfg.tiers) == 1 and cfg.tiers[0].name == "solo-3":
+        from replication import analyze, draw_replication
+        results = analyze(rows, steps, cfg.tiers[0].runs)
+        for name, table in zip(("distribution", "comparisons", "equal_usage"), results):
+            write_csv(out / f"{name}.csv", table)
+        draw_replication(out, rows, steps, series)
+    else:
+        draw(out, rows, summary, series)
+        draw_trials(out, rows)
     draw_matched(out, steps, rows)
     plot_usage(out)
 

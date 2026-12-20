@@ -46,6 +46,9 @@ def ledger(cfg):
                 record = {"promoted": gate["passed"]}
             elif record:
                 file = state / "archive" / record["hash"] / "perf_takehome.py"
+                seed = cfg.out / "audit-seeds" / run.tag() / record["hash"] / "perf_takehome.py"
+                if seed.is_file():
+                    file = seed
                 issues = changed_tests(cfg.workspace / "perf_takehome.py", file)
             if leg["improved_incumbent"]:
                 if not record.get("promoted"):

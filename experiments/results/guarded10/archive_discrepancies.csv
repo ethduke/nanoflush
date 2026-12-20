@@ -1,0 +1,3 @@
+run,leg,verdict_hash,promoted,paired_scores,verdict_score,candidate_score,same_score_hashes
+after-review/solo-3/04,2,ef0549f98d3af1ea,True,12533.0 12533.0 12533.0 12533.0,12533.0,13973.0,
+before-review/solo-3/05,2,659d476301e3fda2,True,12081.0 12081.0 12081.0 12081.0,12081.0,failed,

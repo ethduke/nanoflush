@@ -14,6 +14,32 @@ from vliw_report import events, write_csv
 from vliw_rules import changed_tests
 
 
+def logged_seed(state, leg, archived):
+    """Recover a unique full source listing from the start of the next session.
+
+    The runner coalesces ASCII whitespace when identifying archived files.
+    In Python a change in indentation alone can move an operation out of a loop.
+    Only accept a full listing where every change is to leading indentation.
+    The caller independently tests it and checks the recorded paired scores.
+    """
+    log = state / "logs" / f"leg-{leg + 1:04d}.jsonl"
+    prefix, suffix = archived[:180], archived[-250:]
+    for event in events(log):
+        if event["type"] != "tool.result":
+            continue
+        result = event["payload"].get("structured_result")
+        data = result.get("output") if isinstance(result, dict) else None
+        if not isinstance(data, str):
+            continue
+        data = data.encode()
+        if data.count(prefix) != 1 or data.count(suffix) != 1:
+            continue
+        seed = data[data.index(prefix):data.index(suffix) + len(suffix)]
+        if seed != archived and [s.lstrip() for s in seed.splitlines()] == [s.lstrip() for s in archived.splitlines()]:
+            return seed
+    return None
+
+
 def recheck(cfg, candidate):
     # Each candidate gets a new directory with the pinned simulator from the starter.
     with tempfile.TemporaryDirectory() as tmp:
@@ -94,6 +120,25 @@ def validate(cfg):
                       and e["leg"] == leg and e.get("score") is not None}
             name = event["hash"]
             archive = state / "archive"
+            scores = [e.get("score") for e in history if e["event"] == "candidate"
+                      and e["hash"] == name and e["leg"] <= leg]
+            if guarded and disposition == "promoted" and len(set(scores)) > 1:
+                archived = (archive / name / "perf_takehome.py").read_bytes()
+                pairs = [p["candidate"] for g in gates if g["leg"] == leg for p in g["pairs"]]
+                seed = logged_seed(state, leg, archived)
+                if seed is not None and len(pairs) == 4 and set(pairs) == {event["score"]}:
+                    folder = cfg.out / "audit-seeds" / run.tag() / name
+                    folder.mkdir(parents=True, exist_ok=True)
+                    (folder / "perf_takehome.py").write_bytes(seed)
+                    if scores[0] is not None:
+                        candidates[name + "-archive"] = (archive / name, scores[0], "archive copy")
+                    candidates[name] = (folder, event["score"], "logged next-session seed")
+                    discrepancies.append(dict(run=run.tag(), leg=leg, verdict_hash=name,
+                                              promoted=True, paired_scores=" ".join(map(str, pairs)),
+                                              verdict_score=event["score"], candidate_score=(
+                                                  scores[0] if scores[0] is not None else "failed"),
+                                              same_score_hashes=""))
+                    continue
             if scored.get(name) == event["score"]:
                 candidates[name] = (archive / name, event["score"], disposition)
                 continue

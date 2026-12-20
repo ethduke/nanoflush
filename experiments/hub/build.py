@@ -1,4 +1,5 @@
 """Export only the selected benchmark tables, token counts, plots and audit code."""
+import argparse
 import ast
 import csv
 import hashlib
@@ -10,18 +11,17 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 EXP = HERE.parent
-SOURCE = EXP / "results/guarded"
-OUT = EXP / "out/hub/nanoflush-vliw-v0.1.4"
+
 TABLES = ("trials", "summary", "usage", "observations", "decisions", "validation",
           "developer_checks", "archive_discrepancies", "curves", "retained_curves",
           "both_suites_curves", "worker_calls")
 
 
-def worker_calls():
-    with (SOURCE / "trials.csv").open() as f:
+def worker_calls(source, runs):
+    with (source / "trials.csv").open() as f:
         for row in csv.DictReader(f):
             arm, tier, rep = row["arm"], row["tier"], int(row["rep"])
-            ws = EXP / "out/vliw-guarded/runs" / arm / tier / f"{rep:02d}" / "ws"
+            ws = runs / arm / tier / f"{rep:02d}" / "ws"
             for log in sorted(ws.glob(".nano*/logs/leg-*.jsonl")):
                 idx = 0
                 for line in log.read_text().splitlines():
@@ -48,38 +48,54 @@ def plot_source():
                 yield ast.get_source_segment(src, node)
 
 
-def build():
+def build(replication=False):
+    experiment = "guarded10" if replication else "guarded"
+    source = EXP / "results" / experiment
+    runs = EXP / "out" / f"vliw-{experiment}" / "runs"
+    out = EXP / "out/hub" / ("nanoflush-vliw-replication-v0.2" if replication else "nanoflush-vliw-v0.1.4")
+    tables = list(TABLES)
+    if replication:
+        tables.extend(["distribution", "comparisons", "equal_usage"])
+    if not (source / "archive_discrepancies.csv").exists():
+        tables.remove("archive_discrepancies")
+    template = HERE / ("replication.md" if replication else "card.md")
     sys.path.insert(0, str(EXP))
     from vliw_report import NAMES
 
-    OUT.mkdir(parents=True, exist_ok=False)
-    (OUT / "data").mkdir()
+    out.mkdir(parents=True, exist_ok=False)
+    (out / "data").mkdir()
     # Show friendly names in the default viewer while retaining the original join keys.
-    with (SOURCE / "trials.csv").open() as src, (OUT / "data/trials.csv").open("w", newline="") as dest:
+    with (source / "trials.csv").open() as src, (out / "data/trials.csv").open("w", newline="") as dest:
         rows = csv.DictReader(src)
         writer = csv.DictWriter(dest, fieldnames=["build", *rows.fieldnames], lineterminator="\n")
         writer.writeheader()
         for row in rows:
             writer.writerow(dict(build=NAMES[row["arm"]], **row))
-    for name in TABLES[1:-1]:
-        shutil.copyfile(SOURCE / f"{name}.csv", OUT / f"data/{name}.csv")
-    with (OUT / "data/worker_calls.csv").open("w", newline="") as dest:
+    for name in tables:
+        if name in ("trials", "worker_calls"):
+            continue
+        shutil.copyfile(source / f"{name}.csv", out / f"data/{name}.csv")
+    with (out / "data/worker_calls.csv").open("w", newline="") as dest:
         writer = csv.writer(dest, lineterminator="\n")
         writer.writerow("arm tier rep leg call input_tokens cached_tokens cache_write_tokens output_tokens".split())
-        writer.writerows(worker_calls())
+        writer.writerows(worker_calls(source, runs))
     for name in ("comparison", "matched", "retention"):
-        shutil.copyfile(SOURCE / f"{name}.png", OUT / f"{name}.png")
-    shutil.copyfile(HERE / "verify.py", OUT / "verify.py")
-    (OUT / "plots.py").write_text("\n\n".join(plot_source()) + "\n")
+        shutil.copyfile(source / f"{name}.png", out / f"{name}.png")
+    shutil.copyfile(HERE / "verify.py", out / "verify.py")
+    if replication:
+        shutil.copyfile(EXP / "replication.py", out / "replication.py")
+    (out / "plots.py").write_text("\n\n".join(plot_source()) + "\n")
     configs = "".join(f"- config_name: {t}\n" + ("  default: true\n" if t == "trials" else "")
-                      + f"  data_files:\n  - split: test\n    path: data/{t}.csv\n" for t in TABLES)
-    card = (HERE / "card.md").read_text().replace("CONFIGURATIONS\n", configs)
-    (OUT / "README.md").write_text(card)
-    sums = [f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(OUT)}\n"
-            for p in sorted(OUT.rglob("*")) if p.is_file()]
-    (OUT / "SHA256SUMS").write_text("".join(sums))
-    subprocess.run([sys.executable, "-B", "verify.py"], cwd=OUT, check=True)
+                      + f"  data_files:\n  - split: test\n    path: data/{t}.csv\n" for t in tables)
+    card = template.read_text().replace("CONFIGURATIONS\n", configs)
+    (out / "README.md").write_text(card)
+    sums = [f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(out)}\n"
+            for p in sorted(out.rglob("*")) if p.is_file()]
+    (out / "SHA256SUMS").write_text("".join(sums))
+    subprocess.run([sys.executable, "-B", "verify.py"], cwd=out, check=True)
 
 
 if __name__ == "__main__":
-    build()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--replication", action="store_true")
+    build(parser.parse_args().replication)

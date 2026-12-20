@@ -10,20 +10,19 @@ The default search uses the NanoClimb rules.
 
 ## Preliminary results
 
-In trials with three sessions, **nanoflush RC1 reduced the median cycle count by 58%** compared with NanoClimb.
-The median was 13,348 simulated clock cycles for RC1 and 31,805 for NanoClimb.
+**RC1 did not repeat the 58% reduction in cycles from the pilot.**
+We ran 10 new trials per build on one Very Long Instruction Word (VLIW) task.
+Each trial had three sessions and the same advisory review.
+Fewer simulated cycles are better.
 
-![VLIW cycle counts and estimated model costs for NanoClimb, nanoflush RC0 and nanoflush RC1. Lower cycle counts are better.](experiments/results/guarded/comparison.png)
+![VLIW cycle counts by API-equivalent usage and final scores for all 30 trials](experiments/results/guarded10/comparison.png)
 
-**The most interesting finding is consistency.**
-In these trials, the slowest RC1 program took 13,901 cycles.
-The fastest NanoClimb program took 19,062 cycles.
-The median cost estimate at API rates was 2.10 US cents for RC1 and 1.89 US cents for NanoClimb.
+RC0 had the lowest median at 14,157.5 cycles.
+NanoClimb took 15,144 cycles and RC1 took 15,151.5 cycles at the median.
+RC1 beat NanoClimb in four of ten groups.
+Its median model usage at API rates was 15% lower than NanoClimb’s.
 
-We tested each configuration three times on one Very Long Instruction Word (VLIW) task.
-All three builds used the same advisory critic.
-
-[Results and data on Hugging Face](https://huggingface.co/datasets/ethduke/nanoflush-vliw) · [Test procedure and limits](experiments/results/guarded/README.md)
+[Replication report](experiments/results/guarded10/README.md) · [Data and checks on Hugging Face](https://huggingface.co/datasets/ethduke/nanoflush-vliw-replication) · [Original pilot](https://huggingface.co/datasets/ethduke/nanoflush-vliw)
 
 ## Installation
 
