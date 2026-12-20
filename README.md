@@ -13,6 +13,8 @@ The default search uses the NanoClimb rules.
 In trials with three sessions, **nanoflush RC1 reduced the median cycle count by 58%** compared with NanoClimb.
 The median was 13,348 simulated clock cycles for RC1 and 31,805 for NanoClimb.
 
+![VLIW cycle counts and estimated model costs for NanoClimb, nanoflush RC0 and nanoflush RC1. Lower cycle counts are better.](experiments/results/guarded/comparison.png)
+
 **The most interesting finding is consistency.**
 In these trials, the slowest RC1 program took 13,901 cycles.
 The fastest NanoClimb program took 19,062 cycles.
