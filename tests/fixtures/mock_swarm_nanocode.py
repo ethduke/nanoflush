@@ -14,6 +14,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 
 args = sys.argv[1:]
 os.chdir(args[args.index("-C") + 1])
@@ -74,12 +75,14 @@ script = json.loads(os.environ["NANOFLUSH_TEST_SCRIPT"])
 steps = script[leg] if leg < len(script) else []
 seq = 2
 for step in steps:
+    if step.get("delay"):
+        time.sleep(step["delay"])
     if step.get("python_alias"):
         for name in ("python", "python3"):
             subprocess.run([name, "-c", "import sys; assert sys.version_info.major == 3"], check=True)
         open(os.path.join(dump, "python-ok"), "w").close()
     if step.get("repair"):
-        assert "--resume" in args and "Final repair window" in prompt
+        assert "--resume" in args and "Final repair window" in prompt and "wrong answer" in prompt
         assert "return 41" in open("solver.py").read()
         open(os.path.join(dump, "resumed"), "w").close()
     if "merge_minus" in step:
@@ -94,6 +97,8 @@ for step in steps:
     if step.get("indent"):
         source = open("solver.py").read().replace("    return", "        return")
         open("solver.py", "w").write(source)
+    if step.get("draft"):
+        continue
     cmd = ["nanoclimb-eval"]
     if step.get("override"):
         cmd.append("solver.py")
@@ -105,7 +110,6 @@ for step in steps:
     emit(seq, "tool.call", {"call_id": f"c{seq}", "tool": "Bash", "arguments": {"command": "nanoclimb-eval"}, "model_call_index": 1})
     seq += 1
     if step.get("wait"):
-        import time
         time.sleep(30)
 emit(seq, "model.call.completed", {"call_index": 1, "model": "claude-opus-5-5", "usage": {"input_tokens": 500, "output_tokens": 50, "cost": 0.25}})
 emit(seq + 1, "run.completed", {"status": "completed", "cost_usd": 0.25})

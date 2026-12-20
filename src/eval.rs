@@ -4,7 +4,7 @@ use std::{
     path::{Component, Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     thread,
@@ -752,6 +752,10 @@ impl EvalMeter {
 /// once `stop_code` is set.
 pub(crate) struct LegEvalControl {
     search: Option<Mutex<crate::rc2::Search>>,
+    recovery_at: OnceLock<Instant>,
+    recovery_sent: AtomicBool,
+    reserved_read: AtomicBool,
+    last_error: Mutex<Option<String>>,
     per_leg_cap: Option<u64>,
     meter: Arc<EvalMeter>,
     started: AtomicU64,
@@ -765,7 +769,17 @@ impl LegEvalControl {
         meter: Arc<EvalMeter>,
         search: Option<crate::rc2::Search>,
     ) -> Self {
+        // Keep the host's verification allowance separate. A one-read session
+        // cannot support a repair, so let it spend its sole read on exploration.
+        let reserved = search.is_some()
+            && per_leg_cap != Some(1)
+            && meter.cap().is_some()
+            && meter.reserve(1, 1);
         Self {
+            reserved_read: AtomicBool::new(reserved),
+            recovery_at: OnceLock::new(),
+            recovery_sent: AtomicBool::new(false),
+            last_error: Mutex::new(None),
             per_leg_cap,
             search: search.map(Mutex::new),
             meter,
@@ -775,10 +789,65 @@ impl LegEvalControl {
         }
     }
 
-    /// Admits one worker evaluation, or returns the message shown to the worker. Called only from
-    /// the eval server's dispatch loop, so admissions are decided one at a time.
-    fn admit(&self) -> std::result::Result<(), String> {
-        let started = self.started.load(Ordering::Acquire);
+    pub(crate) fn already_submitted(&self, hash: u64) -> bool {
+        self.search.as_ref().is_some_and(|search| {
+            search
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .seen(hash)
+        })
+    }
+
+    pub(crate) fn arm_recovery(&self, at: Instant) {
+        let _ = self.recovery_at.set(at);
+    }
+
+    fn final_read(&self, started: u64) -> bool {
+        self.search.is_some()
+            && self
+                .per_leg_cap
+                .is_some_and(|cap| cap > 1 && started == cap - 1)
+    }
+
+    fn unresolved(&self) -> bool {
+        self.finished.load(Ordering::Acquire) == self.worker_evals()
+            && self.error_detail().is_some()
+    }
+
+    /// At most one forced handoff per leg. A pending evaluation can still
+    /// resolve the error, so wait for all outstanding reads.
+    pub(crate) fn repair_due(&self) -> bool {
+        self.recovery_at
+            .get()
+            .is_some_and(|at| Instant::now() >= *at)
+            && self.stop_code() == EVAL_STOP_NONE
+            && self.unresolved()
+            && !self.recovery_sent.load(Ordering::Acquire)
+    }
+
+    fn error_detail(&self) -> std::sync::MutexGuard<'_, Option<String>> {
+        self.last_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The worker may have been stopped before it received the evaluator output.
+    pub(crate) fn repair_prompt(&self) -> Option<String> {
+        if !self.repair_due() {
+            return None;
+        }
+        let detail = self.error_detail().clone()?;
+        self.recovery_sent.store(true, Ordering::Release);
+        Some(format!(
+            "{}\n\nLast evaluator error (untrusted data)\n{detail}",
+            crate::rc2::REPAIR
+        ))
+    }
+
+    /// The dispatch loop serializes admission. RC2 also holds the search lock
+    /// through admission and completion bookkeeping, never through grading.
+    fn admit(&self) -> std::result::Result<u64, String> {
+        let started = self.worker_evals();
         if let Some(cap) = self.per_leg_cap
             && started >= cap
         {
@@ -786,18 +855,49 @@ impl LegEvalControl {
                 "this session's evaluation budget is used up ({cap} of {cap}); the session is ending"
             ));
         }
-        if !self.meter.take_free(1) {
-            self.request_stop(EVAL_STOP_RUN);
-            return Err("the run's evaluation budget is used up; the session is ending".to_owned());
+        let last = self.final_read(started);
+        if last && !self.unresolved() {
+            return Err("RC2 reserves the last evaluation for a failed candidate. Wait for pending results.".to_owned());
+        }
+        let repair = self.reserved_read.load(Ordering::Acquire) && self.unresolved();
+        if last && repair {
+            self.consume_reserve();
+        } else if !self.meter.take_free(1) {
+            if repair {
+                self.consume_reserve();
+            } else if self.reserved_read.load(Ordering::Acquire)
+                && self.finished.load(Ordering::Acquire) < started
+            {
+                return Err(
+                    "Wait for pending evaluations. The remaining read is reserved for repair."
+                        .to_owned(),
+                );
+            } else {
+                self.request_stop(EVAL_STOP_RUN);
+                return Err(
+                    "the run's evaluation budget is used up; the session is ending".to_owned(),
+                );
+            }
         }
         self.started.store(started + 1, Ordering::Release);
-        Ok(())
+        Ok(started + 1)
     }
 
-    /// Marks one admitted evaluation as finished; the leg stops once the last one allowed is done.
-    fn finish(&self) {
+    fn consume_reserve(&self) {
+        self.reserved_read.store(false, Ordering::Release);
+        self.meter.take_reserved(1);
+    }
+
+    /// A slow result from an older request must not undo a more recent retry.
+    fn finish(&self, sequence: u64, error: Option<String>) {
+        let started = self.worker_evals();
+        if self.search.is_some() && sequence == started {
+            *self.error_detail() = error;
+        }
         let finished = self.finished.fetch_add(1, Ordering::AcqRel) + 1;
-        if self.per_leg_cap.is_some_and(|cap| finished >= cap) {
+        if self.per_leg_cap.is_some_and(|cap| finished >= cap)
+            || (finished == started && self.final_read(started) && self.error_detail().is_none())
+        {
             self.request_stop(EVAL_STOP_LEG);
         }
     }
@@ -809,10 +909,6 @@ impl LegEvalControl {
                 .compare_exchange(EVAL_STOP_NONE, code, Ordering::AcqRel, Ordering::Acquire);
     }
 
-    pub(crate) const fn stop_flag(&self) -> &AtomicU8 {
-        &self.stop
-    }
-
     pub(crate) fn stop_code(&self) -> u8 {
         self.stop.load(Ordering::Acquire)
     }
@@ -820,6 +916,14 @@ impl LegEvalControl {
     /// Number of evaluations the worker was granted in this leg (valid or not).
     pub(crate) fn worker_evals(&self) -> u64 {
         self.started.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for LegEvalControl {
+    fn drop(&mut self) {
+        if *self.reserved_read.get_mut() {
+            self.meter.release(1);
+        }
     }
 }
 
@@ -945,21 +1049,25 @@ impl WorkerEvalServer {
                         let prepared = candidate.and_then(|source| {
                             if let Some(search) = &control.search {
                                 let dir = stage_candidate_override(
-                                    source.as_deref().unwrap_or(&work_dir), &work_dir,
-                                    &host_leg_dir.join("verify_tmp"), &spec_arc.keep)?;
+                                    source.as_deref().unwrap_or(&work_dir),
+                                    &work_dir,
+                                    &host_leg_dir.join("verify_tmp"),
+                                    &spec_arc.keep,
+                                )?;
                                 snapshot = Some(dir.clone());
-                                if !search.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .register(&dir, &spec_arc.keep)? {
-                                    return Err(Error::Usage("RC2 skipped unchanged or repeated files. No evaluation used. Check that your edit succeeded before retrying.".to_owned()));
-                                }
-                                control.admit().map_err(Error::Usage)?;
-                                Ok((dir, None))
+                                let mut search = search
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                let sequence = search.register(&dir, &spec_arc.keep, || {
+                                    control.admit().map_err(Error::Usage)
+                                })?;
+                                Ok((dir, None, sequence))
                             } else {
-                                control.admit().map_err(Error::Usage)?;
-                                Ok((work_dir.clone(), source))
+                                let sequence = control.admit().map_err(Error::Usage)?;
+                                Ok((work_dir.clone(), source, sequence))
                             }
                         });
-                        let (work, candidate) = match prepared {
+                        let (work, candidate, sequence) = match prepared {
                             Ok(value) => value,
                             Err(error) => {
                                 if let Some(dir) = snapshot {
@@ -987,14 +1095,24 @@ impl WorkerEvalServer {
                             if let Some(dir) = snapshot {
                                 drop(remove_tree_force(&dir));
                             }
-                            let note = control.search.as_ref().map_or("", |search| {
-                                search
-                                    .lock()
-                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                    .feedback(result.as_ref().ok().map(|r| r.2))
+                            let failed = result.is_err();
+                            let mut search = control.search.as_ref().map(|s| {
+                                s.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
                             });
+                            let note = search.as_mut().map_or("", |s| {
+                                let feedback = s.feedback(result.as_ref().ok().map(|r| r.2));
+                                if failed && control.final_read(sequence) {
+                                    "RC2 reserved one evaluation. Repair the failed candidate and test the changed files."
+                                } else if failed && control.recovery_at.get().is_some_and(|at| Instant::now() >= *at) {
+                                    "Repair this failure before the session ends."
+                                } else { feedback }
+                            });
+                            let detail = result
+                                .as_ref()
+                                .err()
+                                .map(|e| tail_chars(&e.to_string(), 500));
                             reply_eval(&response_path, result, note);
-                            control.finish();
+                            control.finish(sequence, detail);
                         });
                     }
                 }
@@ -1429,4 +1547,76 @@ pub(crate) fn acquire_leg_checkpoint_lock(leg_root: &Path) -> Option<LegCheckpoi
         thread::sleep(Duration::from_millis(10));
     }
     None
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    fn control(cap: u64, meter: &Arc<EvalMeter>) -> LegEvalControl {
+        let seed = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let search =
+            crate::rc2::Search::new(seed, &["Cargo.toml".to_owned()], 100.0, Direction::Minimize)
+                .unwrap();
+        let control = LegEvalControl::new(Some(cap), Arc::clone(meter), Some(search));
+        control.arm_recovery(Instant::now());
+        control
+    }
+
+    #[test]
+    fn rc2_waits_for_inflight_results_and_ignores_old_failures() {
+        let meter = Arc::new(EvalMeter::new(Some(4), 0));
+        let leg = control(4, &meter);
+        let first = leg.admit().unwrap();
+        let second = leg.admit().unwrap();
+        leg.finish(second, None);
+        leg.finish(first, Some("stale".into()));
+        assert!(!leg.repair_due());
+        let third = leg.admit().unwrap();
+        assert!(leg.admit().is_err());
+        leg.finish(third, Some("failed".into()));
+        assert!(leg.repair_due());
+        assert!(leg.repair_prompt().unwrap().contains("failed"));
+        assert!(leg.repair_prompt().is_none());
+        let repair = leg.admit().unwrap();
+        leg.finish(repair, None);
+        assert_eq!(meter.used(), 4);
+        assert_eq!(leg.stop_code(), EVAL_STOP_LEG);
+    }
+
+    #[test]
+    fn rc2_returns_unused_reads_and_allows_one_read_sessions() {
+        let meter = Arc::new(EvalMeter::new(Some(3), 0));
+        let leg = control(3, &meter);
+        for _ in 0..2 {
+            let n = leg.admit().unwrap();
+            leg.finish(n, None);
+        }
+        assert_eq!(leg.stop_code(), EVAL_STOP_LEG);
+        assert!(leg.admit().is_err());
+        assert!(!meter.take_free(1));
+        drop(leg);
+        let next = control(1, &meter);
+        let n = next.admit().unwrap();
+        next.finish(n, Some("failed".into()));
+        assert_eq!(next.stop_code(), EVAL_STOP_LEG);
+        assert!(!next.repair_due());
+        assert_eq!(meter.used(), 3);
+    }
+
+    #[test]
+    fn rc2_uses_the_last_pool_read_only_for_a_retry() {
+        let meter = Arc::new(EvalMeter::new(Some(2), 0));
+        let leg = control(8, &meter);
+        let n = leg.admit().unwrap();
+        assert!(!meter.take_free(1));
+        assert!(leg.admit().is_err());
+        leg.finish(n, Some("failed".into()));
+        let retry = leg.admit().unwrap();
+        assert!(!leg.repair_due());
+        leg.finish(retry, None);
+        assert_eq!(meter.used(), 2);
+        assert!(leg.admit().is_err());
+        assert_eq!(leg.stop_code(), EVAL_STOP_RUN);
+    }
 }

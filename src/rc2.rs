@@ -2,7 +2,7 @@
 use std::{collections::HashSet, fs, path::Path};
 
 use crate::{
-    error::Result,
+    error::{Error, Result},
     plan::Direction,
     workspace::{hash_keep_files, validate_keep_path},
 };
@@ -39,8 +39,23 @@ impl Search {
     }
 
     /// Called under the leg lock, including the interval before the first read finishes.
-    pub(crate) fn register(&mut self, dir: &Path, keep: &[String]) -> Result<bool> {
-        Ok(self.seen.insert(hash_keep_files(dir, keep, true)?))
+    pub(crate) fn register(
+        &mut self,
+        dir: &Path,
+        keep: &[String],
+        admit: impl FnOnce() -> Result<u64>,
+    ) -> Result<u64> {
+        let hash = hash_keep_files(dir, keep, true)?;
+        if self.seen.contains(&hash) {
+            return Err(Error::Usage("RC2 skipped unchanged or repeated files. No evaluation used. Check that your edit succeeded before retrying.".to_owned()));
+        }
+        let sequence = admit()?;
+        self.seen.insert(hash);
+        Ok(sequence)
+    }
+
+    pub(crate) fn seen(&self, hash: u64) -> bool {
+        self.seen.contains(&hash)
     }
 
     pub(crate) fn feedback(&mut self, score: Option<f64>) -> &'static str {

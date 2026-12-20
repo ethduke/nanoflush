@@ -4568,9 +4568,9 @@ fn rc2_skips_duplicates_before_charging_and_preserves_indentation() {
             "1",
             "--rc2",
             "--evals-per-leg",
-            "4",
-            "--eval-budget",
             "5",
+            "--eval-budget",
+            "6",
         ],
     );
     assert_run_ok(&out);
@@ -4701,6 +4701,114 @@ fn rc2_resume_reuses_rules_and_retires_resolved_failures() {
             .as_str()
             .unwrap()
             .contains("wrong answer")
+    );
+    drop(remove_tree_force(&root));
+}
+
+#[test]
+fn rc2_repair_is_triggered_by_a_failure_after_the_boundary() {
+    let root = make_temp_dir("rc2-late");
+    let (repo, dump, out) = run_swarm_arm(
+        &root,
+        r#"[
+        [{"cycles":900},{"cycles":700,"answer":41,"delay":6.2,"wait":true}],
+        [{"cycles":700,"repair":true}]
+    ]"#,
+        "keep",
+        &[
+            "--legs",
+            "1",
+            "--rc2",
+            "--evals-per-leg",
+            "3",
+            "--eval-budget",
+            "4",
+            "--leg-timeout",
+            "8",
+        ],
+    );
+    assert_run_ok(&out);
+    assert!(dump.join("resumed").exists());
+    let (_, legs) = read_history(&repo);
+    assert_eq!(legs[0]["turns"], 2);
+    assert_eq!(legs[0]["worker_evals"], 3);
+    assert_eq!(read_status_json(&repo)["evals_used"], 4);
+    assert_eq!(
+        read_status_json(&repo)["incumbent_score"].as_f64(),
+        Some(700.0)
+    );
+    drop(remove_tree_force(&root));
+}
+
+#[test]
+fn rc2_does_not_interrupt_a_successful_retry_at_the_boundary() {
+    let root = make_temp_dir("rc2-healthy");
+    let (repo, dump, out) = run_swarm_arm(
+        &root,
+        r#"[
+        [{"cycles":900,"answer":41},{"cycles":850},{"cycles":700,"delay":6.2}]
+    ]"#,
+        "keep",
+        &[
+            "--legs",
+            "1",
+            "--rc2",
+            "--evals-per-leg",
+            "4",
+            "--eval-budget",
+            "5",
+            "--leg-timeout",
+            "8",
+        ],
+    );
+    assert_run_ok(&out);
+    let (_, legs) = read_history(&repo);
+    assert_eq!(legs[0]["turns"], 1);
+    assert!(!dump.join("prompt-1.txt").exists());
+    assert_eq!(legs[0]["worker_evals"], 3);
+    assert_eq!(read_status_json(&repo)["evals_used"], 4);
+    assert_eq!(
+        read_status_json(&repo)["incumbent_score"].as_f64(),
+        Some(700.0)
+    );
+    drop(remove_tree_force(&root));
+}
+
+#[test]
+fn rc2_passes_a_draft_to_the_next_session_without_scoring_it() {
+    let root = make_temp_dir("rc2-draft");
+    let (repo, dump, out) = run_swarm_arm(
+        &root,
+        r#"[
+        [{"cycles":900},{"cycles":150,"draft":true}],[],
+        [{"cycles":800}],[]
+    ]"#,
+        "keep",
+        &["--legs", "2", "--rc2", "--evals-per-leg", "4"],
+    );
+    assert_run_ok(&out);
+    let kit = read_json_file(&dump.join("kit-2.json"));
+    assert!(
+        kit["unfinished/solver.py"]
+            .as_str()
+            .unwrap()
+            .contains("return 150")
+    );
+    assert_eq!(
+        read_json_file(&dump.join("seed-2.json"))["seed_cycles"],
+        900
+    );
+    assert_eq!(
+        read_status_json(&repo)["incumbent_score"].as_f64(),
+        Some(800.0)
+    );
+    assert_eq!(read_status_json(&repo)["evals_used"], 4);
+    assert_eq!(
+        read_json_lines(&repo.join(".nanoflush/archive.jsonl"))
+            .iter()
+            .filter(|r| r["event"] == "candidate")
+            .count(),
+        2
     );
     drop(remove_tree_force(&root));
 }

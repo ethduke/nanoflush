@@ -197,7 +197,7 @@ fn run_verifier_once(req: &VerifierRequest<'_>, prompt: &str) -> VerifierAttempt
         timeout_secs: VERIFIER_TIMEOUT_SECS,
         event_log_path: None,
         referee_hook: None,
-        stop_flag: None,
+        worker_control: None,
     };
     let turn = run_agent_turn(&mut turn_req);
     drop(remove_tree_force(&temp_root));

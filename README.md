@@ -99,7 +99,9 @@ The runner saves this choice when you continue a run.
 - After two attempts with less than 1% gain each, the runner asks the worker to try a different design.
 - A merge needs a second program with a distinct change. Use `--merge-every` or `--method swarm-evolve` to enable merges.
 - The next session gets up to three unresolved errors and one failed program for inspection.
-- In a two-minute session, the runner reserves the last 30 seconds for repairs. The worker needs time, model budget and evaluations left.
+- During the last 30 seconds of a two-minute session, a failed evaluation can trigger a repair. A worker with a valid result continues without interruption.
+- With a limit of eight evaluations, the worker can use seven for search. The eighth is for a repair if the seventh fails.
+- The next session on the same island can inspect the last unfinished edit in `kit/unfinished/`. The verified file remains the starting point.
 
 RC2 enables `--archive`. It keeps the same critic rules.
 The [implementation notes](ROADMAP.md#rc2) give the limits of these checks.

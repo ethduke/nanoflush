@@ -5,7 +5,7 @@ use std::{
     process::{Command, Stdio},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
         mpsc::{self, RecvTimeoutError},
     },
     thread,
@@ -39,6 +39,7 @@ pub(crate) enum StopReason {
     PlateauReset,
     TimedOut,
     EvalBudgetReached,
+    Repair,
 }
 
 pub(crate) struct LiveRefereeState<'a> {
@@ -192,8 +193,8 @@ pub(crate) struct AgentTurnRequest<'a, 'h, 'r> {
     pub(crate) timeout_secs: u64,
     pub(crate) event_log_path: Option<&'a Path>,
     pub(crate) referee_hook: Option<&'h mut LiveRefereeState<'r>>,
-    /// Set non-zero by the leg's eval server when its evaluation budget is used up.
-    pub(crate) stop_flag: Option<&'a AtomicU8>,
+    /// Only workers can exhaust a leg's evaluation budget or request repair.
+    pub(crate) worker_control: Option<&'a crate::eval::LegEvalControl>,
 }
 
 #[derive(Clone, Debug)]
@@ -448,12 +449,18 @@ fn pump_events(
                 return Ok((StopReason::Completed, telemetry, status.code()));
             }
         }
-        if req
-            .stop_flag
-            .is_some_and(|flag| flag.load(Ordering::Acquire) != 0)
-        {
-            terminate_process_group(child);
-            return Ok((StopReason::EvalBudgetReached, telemetry, None));
+        if let Some(control) = req.worker_control {
+            if control.stop_code() != crate::eval::EVAL_STOP_NONE {
+                terminate_process_group(child);
+                return Ok((StopReason::EvalBudgetReached, telemetry, None));
+            }
+            if control.repair_due()
+                && (req.resume_session_id.is_some()
+                    || telemetry.session_id().is_some_and(|s| !s.is_empty()))
+            {
+                terminate_process_group(child);
+                return Ok((StopReason::Repair, telemetry, None));
+            }
         }
         if started.elapsed() >= deadline {
             terminate_process_group(child);
