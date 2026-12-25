@@ -96,6 +96,9 @@ options:
       --fork K                     [nanoflush] synchronized rounds: K legs start from the same best file, the round waits for all of them,
                                    and the best verified result seeds the next round. Each leg counts toward --legs. --workers then
                                    limits how many branches run at once (default: all K). Greedy mode only; no preset enables it
+      --fork-solo N                [nanoflush] with --fork: after each round, one worker continues alone from the best file in a single
+                                   session with N times the limits (--evals-per-leg, --leg-minutes, --leg-timeout, --leg-usd).
+                                   It counts as one leg. Set --evals-per-leg or --leg-minutes, or it ends at the first wrap-up
       --kit DIR                    [nanoflush] copy DIR read-only into every fresh leg workspace as kit/ and mention it in the worker prompt
       --evals-per-leg N            [nanoflush] fixed leg budget: a leg ends once the worker has used N evaluations (implies --no-referee;
                                    a worker that wraps up early is resumed until the budget is used up)
@@ -426,6 +429,7 @@ const fn common_allowed_flags() -> &'static [&'static str] {
         "eval-budget",
         "merge-every",
         "fork",
+        "fork-solo",
         "rules-cmd",
         "method",
         "noise-reads",
@@ -746,6 +750,7 @@ fn execute_legs(
             extra_nc_args: &extra_nc_args,
             workers,
             fork_parallel,
+            fork_solo: settings.fork_solo,
             swarm_mode,
             seed_dirs: &seed_dirs,
             max_legs,
@@ -836,6 +841,10 @@ fn fork_settings_from_flags(parsed: &ParsedArgs) -> Result<ForkSettings> {
     if fork.is_some_and(|branches| branches < 2) {
         return Err(Error::Usage("--fork must be at least 2".to_owned()));
     }
+    let fork_solo = parsed.parse_u32("fork-solo")?;
+    if fork_solo == Some(0) {
+        return Err(Error::Usage("--fork-solo must be at least 1".to_owned()));
+    }
     let rules_cmd = parsed.one("rules-cmd")?;
     if rules_cmd
         .as_deref()
@@ -861,6 +870,7 @@ fn fork_settings_from_flags(parsed: &ParsedArgs) -> Result<ForkSettings> {
         rc2: parsed.flag("rc2"),
         merge_every,
         fork,
+        fork_solo,
         evals_per_leg,
         leg_minutes,
         eval_budget,

@@ -43,6 +43,9 @@ pub struct ForkSettings {
     /// `--fork K`: synchronized rounds of `K` legs from one frozen seed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork: Option<u32>,
+    /// `--fork-solo N`: one session with `N` times the session limits after every fork round.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_solo: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evals_per_leg: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -121,6 +124,11 @@ impl ForkSettings {
                 "--promote-bar requires --paired-reads K".to_owned(),
             ));
         }
+        if self.fork_solo.is_some() && self.fork.is_none() {
+            return Err(Error::Usage(
+                "--fork-solo requires --fork K (it runs between fork rounds)".to_owned(),
+            ));
+        }
         if self.merge_every.is_some() && !self.archive {
             return Err(Error::Usage(
                 "--merge-every requires --archive (merge parents come from the archive)".to_owned(),
@@ -148,6 +156,9 @@ impl ForkSettings {
         }
         if let Some(branches) = self.fork {
             parts.push(format!("fork rounds of {branches}"));
+        }
+        if let Some(factor) = self.fork_solo {
+            parts.push(format!("solo phase of {factor}x"));
         }
         if self.no_hint {
             parts.push("no hint".to_owned());

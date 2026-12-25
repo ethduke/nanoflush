@@ -113,6 +113,9 @@ pub struct LegRecord {
     /// `--fork` only: the synchronized round this leg was a branch of (from 1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork_round: Option<u32>,
+    /// `--fork-solo` only: `true` for the solo session that followed that round.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fork_solo: bool,
 }
 
 /// `--evals-per-leg N` / `--leg-minutes M`: a leg runs to a fixed budget instead of being ended
@@ -246,6 +249,8 @@ pub(crate) struct RunOptions<'a> {
     pub(crate) workers: u32,
     /// `--fork`: run synchronized rounds, with at most this many branches at the same time.
     pub(crate) fork_parallel: Option<u32>,
+    /// `--fork-solo`: session limits of the solo phase after each round, as a multiple.
+    pub(crate) fork_solo: Option<u32>,
     pub(crate) swarm_mode: SwarmMode,
     pub(crate) seed_dirs: &'a [PathBuf],
     pub(crate) max_legs: Option<u32>,
@@ -328,6 +333,7 @@ struct LegAssignment {
     plateau_threshold: u8,
     reserved_cap: NanoUsd,
     fork_round: Option<u32>,
+    fork_solo: bool,
     /// Evaluations still set aside for this leg's host-side reads (harvest verification and the
     /// paired gate); whatever is left is released when the leg completes.
     eval_reserve: Cell<u64>,
@@ -778,6 +784,8 @@ fn live_total_budget_cap(opts: &RunOptions<'_>, initial_plan: &Plan) -> Option<N
 /// branch meets the promotion rules first, against the seed they all started from, and the next
 /// one gets its turn only against whatever is then the incumbent.
 ///
+/// With `--fork-solo` every round is followed by one solo session (see [`run_solo_phase`]).
+///
 /// A round is shorter than `K` when the leg, dollar or evaluation budget cannot pay for all of it.
 fn run_fork_rounds(
     opts: &RunOptions<'_>,
@@ -793,16 +801,31 @@ fn run_fork_rounds(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = &guard.state;
-        let last_round = state.completed_legs.iter().filter_map(|leg| leg.fork_round);
+        let legs = &state.completed_legs;
+        let last_round = legs.iter().filter_map(|leg| leg.fork_round).max();
+        let solo_done = legs
+            .iter()
+            .any(|leg| leg.fork_solo && leg.fork_round == last_round);
         (
             state.incumbent_score,
             state.total_spent_usd,
-            last_round.max().unwrap_or(0),
+            last_round.unwrap_or(0),
+            solo_done,
         )
     };
     let unit = unit_pad(&plan.unit);
     loop {
-        let (seed_score, spent, last_round) = snapshot();
+        // The phase comes from the recorded legs, so a resumed run picks up where it stopped.
+        let (seed_score, spent, last_round, solo_done) = snapshot();
+        if let Some(factor) = opts.fork_solo
+            && last_round > 0
+            && !solo_done
+        {
+            if !run_solo_phase(opts, plan, pool, live_budget, log_lock, last_round, factor)? {
+                return Ok(());
+            }
+            continue;
+        }
         let round = last_round.saturating_add(1);
         let mut branches = VecDeque::new();
         for slot_idx in 0..usize::try_from(opts.workers).unwrap_or(1) {
@@ -824,9 +847,13 @@ fn run_fork_rounds(
         if count == 0 {
             return Ok(());
         }
-        // Branches that run first must not spend what their siblings were promised.
+        // Branches that run first must not spend what their siblings, or the solo session after
+        // them, were promised.
         if let Some(cap) = live_total_budget_cap(opts, plan) {
-            let share = cap.saturating_sub(spent).nano() / u64::try_from(count).unwrap_or(1);
+            let shares = u64::try_from(count)
+                .unwrap_or(1)
+                .saturating_add(u64::from(opts.fork_solo.unwrap_or(0)));
+            let share = cap.saturating_sub(spent).nano() / shares;
             for branch in &mut branches {
                 branch.reserved_cap = branch.reserved_cap.min(NanoUsd::from_nano(share));
             }
@@ -904,6 +931,56 @@ fn run_fork_rounds(
             return Err(err);
         }
     }
+}
+
+/// `--fork-solo N`: one worker alone, in one session, from the current best. It is an ordinary leg
+/// with every session limit multiplied by `N`. Returns `false` when no budget is left to start it.
+fn run_solo_phase(
+    opts: &RunOptions<'_>,
+    plan: &Plan,
+    pool: &Arc<(Mutex<SharedPool>, Condvar)>,
+    live_budget: Option<&Arc<LivePoolBudget>>,
+    log_lock: &Arc<Mutex<()>>,
+    round: u32,
+    factor: u32,
+) -> Result<bool> {
+    let budget = live_budget.map(Arc::as_ref);
+    // Acquired under the ordinary limits: a leftover too small for the full phase is still used.
+    let Some(mut leg) = acquire_next_leg(0, opts, plan, pool, budget, log_lock)? else {
+        return Ok(false);
+    };
+    leg.fork_round = Some(round);
+    leg.fork_solo = true;
+    log_line(
+        log_lock,
+        &format!(
+            "solo phase after round {round} · {factor}x session limits from {}{}",
+            format_score(leg.starting_score),
+            unit_pad(&plan.unit)
+        ),
+    );
+    let session_cap = opts.leg_budget_override.unwrap_or(plan.leg_budget_usd);
+    leg.reserved_cap = NanoUsd::from_nano(session_cap.nano().saturating_mul(u64::from(factor)));
+    if let Some(cap) = live_total_budget_cap(opts, plan) {
+        let spent = pool
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .state
+            .total_spent_usd;
+        leg.reserved_cap = leg.reserved_cap.min(cap.saturating_sub(spent));
+    }
+    let solo_opts = RunOptions {
+        leg_timeout_secs: opts.leg_timeout_secs.saturating_mul(u64::from(factor)),
+        leg_budget: opts.leg_budget.map(|limit| LegBudget {
+            evals: limit.evals.map(|evals| evals.saturating_mul(factor)),
+            minutes: limit.minutes.map(|minutes| minutes * f64::from(factor)),
+        }),
+        ..opts.clone()
+    };
+    let result = execute_branch(&solo_opts, plan, &leg, live_budget, log_lock);
+    complete_assigned_leg(&solo_opts, plan, pool, budget, log_lock, &leg, result)?;
+    Ok(true)
 }
 
 /// Runs one branch, retrying a worker that fails before making progress like an ordinary slot.
@@ -1564,6 +1641,7 @@ fn build_slot_assignment(
                 plateau_threshold: threshold,
                 reserved_cap,
                 fork_round: None,
+                fork_solo: false,
                 eval_reserve: Cell::new(0),
             }
         }
@@ -1581,6 +1659,7 @@ fn build_slot_assignment(
                 plateau_threshold: threshold,
                 reserved_cap,
                 fork_round: None,
+                fork_solo: false,
                 eval_reserve: Cell::new(0),
             }
         }
@@ -2171,6 +2250,7 @@ fn complete_assigned_leg(
             && !improved_global,
         rules_rejected: !rules_ok,
         fork_round: assignment.fork_round,
+        fork_solo: assignment.fork_solo,
     };
 
     guard.state.completed_legs.push(record.clone());
