@@ -80,6 +80,13 @@ The total cost can exceed the budget.
 | `--method fork-and-flush` | Gives each session the notes from `--kit DIR`. Sets a limit of eight evaluations per session. Omits the target score. |
 | `--method swarm-evolve` | Saves each candidate. Every third session can combine two candidates. A critic checks each proposed improvement. |
 
+Neither method starts parallel branches. Add `--fork 4` for synchronized rounds:
+
+- Four sessions start from the same best file, each with a clean context.
+- The round waits for all of them. The best verified result seeds the next round.
+- Each branch counts as one session for `--legs`. With `--fork 4 --legs 12`, the run has three rounds.
+- `--workers 1` runs the branches one at a time. By default, all of them run in parallel.
+
 By default, both methods compare each candidate with the best file four times.
 The mean score must improve by at least 1%.
 An objection from the critic stops a replacement only if the evaluator confirms the failure twice.
