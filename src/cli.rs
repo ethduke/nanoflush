@@ -93,6 +93,9 @@ options:
       --hint-first-leg             generate a stretch target on leg 1 as well (useful when starting from pre-optimized seeds)
       --eval-timeout SECS          per-evaluation timeout in seconds (default: 300)
       --leg-timeout SECS           per-leg wall-clock safety limit in seconds (default: 7200)
+      --fork K                     [nanoflush] synchronized rounds: K legs start from the same best file, the round waits for all of them,
+                                   and the best verified result seeds the next round. Each leg counts toward --legs. --workers then
+                                   limits how many branches run at once (default: all K). Greedy mode only; no preset enables it
       --kit DIR                    [nanoflush] copy DIR read-only into every fresh leg workspace as kit/ and mention it in the worker prompt
       --evals-per-leg N            [nanoflush] fixed leg budget: a leg ends once the worker has used N evaluations (implies --no-referee;
                                    a worker that wraps up early is resumed until the budget is used up)
@@ -422,6 +425,7 @@ const fn common_allowed_flags() -> &'static [&'static str] {
         "leg-minutes",
         "eval-budget",
         "merge-every",
+        "fork",
         "rules-cmd",
         "method",
         "noise-reads",
@@ -640,14 +644,18 @@ fn execute_legs(
         .one("referee-thinking")?
         .unwrap_or_else(|| DEFAULT_REFEREE_THINKING.to_owned());
     let extra_nc_args = parsed.collect_nc_args()?;
-    let workers = parsed.parse_u32("workers")?.unwrap_or(1);
-    if workers == 0 {
+    let explicit_workers = parsed.parse_u32("workers")?;
+    if explicit_workers == Some(0) {
         return Err(Error::Usage("--workers must be at least 1".to_owned()));
     }
     let swarm_mode = match parsed.one("swarm-mode")? {
         Some(raw) => SwarmMode::parse(&raw)?,
         None => SwarmMode::Greedy,
     };
+    // Before the rules are recorded, so a refused command leaves no trace in state.json.
+    if parsed.one("fork")?.is_some() {
+        check_fork_mode(swarm_mode)?;
+    }
     let seed_dirs: Vec<PathBuf> = parsed
         .many("seed-dir")
         .into_iter()
@@ -666,11 +674,6 @@ fn execute_legs(
     if explicit_legs == Some(0) {
         return Err(Error::Usage("--legs must be at least 1".to_owned()));
     }
-    let max_legs = match (explicit_legs, total_budget_cap) {
-        (Some(n), _) => Some(n),
-        (None, Some(_)) => None,
-        (None, None) => Some(DEFAULT_SOLO_LEGS.saturating_mul(workers)),
-    };
     let base_plateau_threshold =
         parsed.parse_u8_range("plateau-threshold", default_base_threshold(), 100)?;
     let referee_wall_interval_secs =
@@ -688,6 +691,19 @@ fn execute_legs(
         writeln!(err_out, "nanoflush: rules · {}", settings.describe())
             .map_err(|err| Error::io("write rules summary", Path::new("stderr"), err))?;
     }
+    if settings.fork.is_some() {
+        check_fork_mode(swarm_mode)?;
+    }
+    // Every branch of a round owns a slot, even when fewer of them run at the same time.
+    let workers = settings.fork.or(explicit_workers).unwrap_or(1);
+    let fork_parallel = settings
+        .fork
+        .map(|branches| explicit_workers.unwrap_or(branches).min(branches));
+    let max_legs = match (explicit_legs, total_budget_cap) {
+        (Some(n), _) => Some(n),
+        (None, Some(_)) => None,
+        (None, None) => Some(DEFAULT_SOLO_LEGS.saturating_mul(workers)),
+    };
     let leg_budget = (settings.evals_per_leg.is_some() || settings.leg_minutes.is_some())
         .then_some(LegBudget {
             evals: settings.evals_per_leg,
@@ -729,6 +745,7 @@ fn execute_legs(
             referee_thinking: Some(referee_thinking.as_str()),
             extra_nc_args: &extra_nc_args,
             workers,
+            fork_parallel,
             swarm_mode,
             seed_dirs: &seed_dirs,
             max_legs,
@@ -758,6 +775,16 @@ fn execute_legs(
         state,
         err_out,
     )
+}
+
+fn check_fork_mode(swarm_mode: SwarmMode) -> Result<()> {
+    if swarm_mode == SwarmMode::Isolated {
+        return Err(Error::Usage(
+            "--fork needs --swarm-mode greedy: every branch of a round starts from the shared best"
+                .to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 /// Reads every fork flag into one [`ForkSettings`], checking each value on its own. Presets are
@@ -805,6 +832,10 @@ fn fork_settings_from_flags(parsed: &ParsedArgs) -> Result<ForkSettings> {
     if merge_every == Some(0) {
         return Err(Error::Usage("--merge-every must be at least 1".to_owned()));
     }
+    let fork = parsed.parse_u32("fork")?;
+    if fork.is_some_and(|branches| branches < 2) {
+        return Err(Error::Usage("--fork must be at least 2".to_owned()));
+    }
     let rules_cmd = parsed.one("rules-cmd")?;
     if rules_cmd
         .as_deref()
@@ -829,6 +860,7 @@ fn fork_settings_from_flags(parsed: &ParsedArgs) -> Result<ForkSettings> {
         archive: parsed.flag("archive"),
         rc2: parsed.flag("rc2"),
         merge_every,
+        fork,
         evals_per_leg,
         leg_minutes,
         eval_budget,

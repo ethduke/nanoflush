@@ -4812,3 +4812,294 @@ fn rc2_passes_a_draft_to_the_next_session_without_scoring_it() {
     );
     drop(remove_tree_force(&root));
 }
+
+/// Worker for the `--fork` tests. `NANOFLUSH_TEST_SCRIPT` maps a slot to one step per leg it
+/// runs: `cycles` to submit, `delay` before submitting, `answer`, or `crash` to die at once.
+/// Legs with `meet: N` wait until N workers are running, which proves they overlap.
+const FORK_MOCK: &str = r#"#!/usr/bin/env python3
+import json, os, pathlib, re, subprocess, sys, time
+args = sys.argv[1:]
+os.chdir(args[args.index("-C") + 1])
+sys.stdin.read()
+dump = pathlib.Path(os.environ["NANOFLUSH_TEST_DUMP"])
+slot = int(os.environ["NANOCLIMB_WORKER_SLOT"])
+def emit(seq, kind, payload):
+    print(json.dumps({"protocol_version": 1, "request_id": "r", "seq": seq, "type": kind, "payload": payload}), flush=True)
+turn = len(list(dump.glob(f"start-{slot}-*")))
+seed = int(re.search(r"return (\d+)\s*$", open("solver.py").read()).group(1))
+(dump / f"start-{slot}-{turn}").write_text(json.dumps({"slot": slot, "turn": turn, "seed": seed, "start": time.time()}))
+steps = json.loads(os.environ["NANOFLUSH_TEST_SCRIPT"]).get(str(slot), [])
+step = steps[turn] if turn < len(steps) else {}
+if step.get("crash"):
+    sys.exit(3)
+emit(1, "input.accepted", {"session_id": f"s{slot}-{turn}", "turn_id": "t", "item_id": "i", "kind": "prompt"})
+if "meet" in step:
+    deadline = time.time() + 60
+    while len(list(dump.glob("start-*-0"))) < step["meet"]:
+        assert time.time() < deadline, "the branches of a round did not overlap"
+        time.sleep(0.02)
+time.sleep(step.get("delay", 0))
+if "cycles" in step:
+    open("solver.py", "w").write(f"def answer():\n    return {step.get('answer', 42)}\n\ndef cycles():\n    return {step['cycles']}\n")
+    subprocess.run(["nanoclimb-eval"], capture_output=True)
+cost = step.get("cost", 0.25)
+(dump / f"end-{slot}-{turn}").write_text(str(time.time()))
+emit(2, "model.call.completed", {"call_index": 1, "model": "claude-opus-5-5", "usage": {"input_tokens": 500, "output_tokens": 50, "cost": cost}})
+emit(3, "run.completed", {"status": "completed", "cost_usd": cost})
+"#;
+
+fn run_fork_arm(root: &Path, script: &str, extra: &[&str]) -> (PathBuf, std::process::Output) {
+    fs::create_dir_all(root.join("dump")).expect("create fork dump");
+    let repo = root.join("repo");
+    if !repo.is_dir() {
+        stage_sample_repo(root);
+    }
+    let mock = root.join("mock_fork.py");
+    write_executable(&mock, FORK_MOCK);
+    let mut args = vec![
+        "--cd",
+        repo.to_str().unwrap(),
+        "--nc",
+        mock.to_str().unwrap(),
+        "--keep",
+        "solver.py",
+        "--eval",
+        SAMPLE_EVAL,
+        "--min",
+        "--unit",
+        "cycles",
+        "--no-referee",
+    ];
+    args.extend_from_slice(extra);
+    args.push("Minimize cycles");
+    let out = Command::new(env!("CARGO_BIN_EXE_nanoflush"))
+        .env("NANOFLUSH_TEST_SCRIPT", script)
+        .env("NANOFLUSH_TEST_DUMP", root.join("dump"))
+        .args(&args)
+        .output()
+        .expect("run fork arm");
+    (repo, out)
+}
+
+fn fork_start(root: &Path, slot: u32, turn: u32) -> Value {
+    read_json_file(&root.join(format!("dump/start-{slot}-{turn}")))
+}
+
+fn fork_end(root: &Path, slot: u32, turn: u32) -> f64 {
+    fs::read_to_string(root.join(format!("dump/end-{slot}-{turn}")))
+        .expect("read branch end")
+        .parse()
+        .expect("branch end is a time")
+}
+
+#[test]
+fn fork_round_runs_together_waits_for_all_and_continues_the_best_branch() {
+    let root = make_temp_dir("fork-round");
+    // Slot 0 finishes first with 705. Slot 3 finishes last with 700, which is under the 10% bar
+    // against 705: promoting in finishing order would keep 705.
+    let script = r#"{
+        "0": [{"meet": 4, "cycles": 705}, {"cycles": 690}],
+        "1": [{"meet": 4, "cycles": 900}],
+        "2": [{"meet": 4, "cycles": 100, "answer": 41}],
+        "3": [{"meet": 4, "delay": 1.5, "cycles": 700}, {"cycles": 500}]
+    }"#;
+    let (repo, out) = run_fork_arm(
+        &root,
+        script,
+        &[
+            "--no-hint",
+            "--fork",
+            "4",
+            "--legs",
+            "8",
+            "--paired-reads",
+            "2",
+            "--promote-bar",
+            "10",
+        ],
+    );
+    assert_run_ok(&out);
+    let slowest = fork_end(&root, 3, 0);
+    for slot in 0..4 {
+        assert_eq!(fork_start(&root, slot, 0)["seed"], 1000);
+        let next = fork_start(&root, slot, 1);
+        assert_eq!(next["seed"], 700, "round 2 continues the best branch");
+        assert!(next["start"].as_f64().unwrap() > slowest);
+    }
+    let status = read_status_json(&repo);
+    assert_eq!(status["incumbent_score"], 500.0);
+    let (gates, legs) = read_history(&repo);
+    let rounds: Vec<_> = legs
+        .iter()
+        .map(|leg| leg["fork_round"].as_u64().unwrap())
+        .collect();
+    assert_eq!(rounds, [1, 1, 1, 1, 2, 2, 2, 2]);
+    let winners: Vec<_> = legs
+        .iter()
+        .filter(|leg| leg["improved_incumbent"] == true)
+        .map(|leg| leg["leg_best_score"].as_f64().unwrap())
+        .collect();
+    assert_eq!(winners, [700.0, 500.0]);
+    assert_eq!(gates.len(), 2, "only the best branch of a round is re-read");
+    // Assigning a round must not wait on siblings that have not started.
+    let gap = fork_start(&root, 0, 1)["start"].as_f64().unwrap() - slowest;
+    assert!(gap < 9.0, "round 2 started {gap:.1}s after round 1");
+    fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn fork_branches_share_a_seed_when_run_one_at_a_time_and_a_last_round_can_be_short() {
+    let root = make_temp_dir("fork-serial");
+    let script = r#"{
+        "0": [{"cycles": 600}, {"cycles": 550}],
+        "1": [{"cycles": 800}, {"cycles": 400}],
+        "2": [{"cycles": 900}]
+    }"#;
+    let (repo, out) = run_fork_arm(
+        &root,
+        script,
+        &["--fork", "3", "--no-hint", "--workers", "1", "--legs", "5"],
+    );
+    assert_run_ok(&out);
+    for slot in 0..3 {
+        assert_eq!(fork_start(&root, slot, 0)["seed"], 1000);
+    }
+    for slot in 1..3 {
+        let start = fork_start(&root, slot, 0)["start"].as_f64().unwrap();
+        assert!(start > fork_end(&root, slot - 1, 0), "one at a time");
+    }
+    assert_eq!(fork_start(&root, 0, 1)["seed"], 600);
+    assert_eq!(fork_start(&root, 1, 1)["seed"], 600);
+    assert!(!root.join("dump/start-2-1").exists());
+    assert_eq!(read_status_json(&repo)["incumbent_score"], 400.0);
+
+    // A resumed run keeps the rule and the round count.
+    let (_, out) = run_fork_arm(&root, script, &["--workers", "1", "--legs", "3"]);
+    assert_run_ok(&out);
+    let (_, legs) = read_history(&repo);
+    let rounds: Vec<_> = legs
+        .iter()
+        .map(|leg| leg["fork_round"].as_u64().unwrap())
+        .collect();
+    assert_eq!(rounds, [1, 1, 1, 2, 2, 3, 3, 3]);
+    fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn fork_round_falls_back_to_the_next_branch_when_the_best_is_refused() {
+    let root = make_temp_dir("fork-refused");
+    let script = r#"{"0": [{"cycles": 300}], "1": [{"cycles": 500}]}"#;
+    let (repo, out) = run_fork_arm(
+        &root,
+        script,
+        &[
+            "--no-hint",
+            "--fork",
+            "2",
+            "--legs",
+            "2",
+            "--rules-cmd",
+            "! grep -q 'return 300' solver.py",
+        ],
+    );
+    assert_run_ok(&out);
+    assert_eq!(read_status_json(&repo)["incumbent_score"], 500.0);
+    let (_, legs) = read_history(&repo);
+    assert_eq!(legs[0]["leg_best_score"], 300.0);
+    assert_eq!(legs[0]["rules_rejected"], true);
+    assert_eq!(legs[1]["improved_incumbent"], true);
+    fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn fork_round_retries_a_crashed_branch_from_the_same_seed() {
+    let root = make_temp_dir("fork-crash");
+    // The crashed start counts as turn 0 of slot 1, so its retry reads the second step.
+    let script = r#"{"0": [{"cycles": 700}], "1": [{"crash": true}, {"cycles": 600}]}"#;
+    let (repo, out) = run_fork_arm(
+        &root,
+        script,
+        &["--fork", "2", "--no-hint", "--workers", "1", "--legs", "2"],
+    );
+    assert_run_ok(&out);
+    assert_eq!(fork_start(&root, 1, 1)["seed"], 1000);
+    assert_eq!(read_status_json(&repo)["incumbent_score"], 600.0);
+    assert_eq!(read_history(&repo).1.len(), 2);
+    fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn fork_rounds_stop_when_a_budget_runs_out() {
+    let root = make_temp_dir("fork-budget");
+    // $4 in total: four branches at $0.50 per round, so the run ends without a leg limit.
+    let step = r#"[{"cost": 0.5}, {"cost": 0.5}, {"cost": 0.5}, {"cost": 0.5}, {"cost": 0.5}]"#;
+    let script = format!(r#"{{"0": {step}, "1": {step}, "2": {step}, "3": {step}}}"#);
+    let (repo, out) = run_fork_arm(
+        &root.join("usd"),
+        &script,
+        &[
+            "--fork",
+            "4",
+            "--no-hint",
+            "--budget-usd",
+            "4",
+            "--leg-usd",
+            "2",
+        ],
+    );
+    assert_run_ok(&out);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("fork round 1 · 4 branch(es)"), "{stderr}");
+    assert!(stderr.contains("cap = $1.00"), "equal shares: {stderr}");
+    let spent = read_json_file(&repo.join(".nanoflush/state.json"))["total_spent_usd"]
+        .as_str()
+        .unwrap()
+        .parse::<f64>()
+        .unwrap();
+    assert!((3.5..=4.0).contains(&spent), "spent {spent}");
+
+    // Ten evaluations: each branch sets one aside for its verification read.
+    let step = r#"[{"cycles": 900}, {"cycles": 800}, {"cycles": 700}, {"cycles": 600}]"#;
+    let script = format!(r#"{{"0": {step}, "1": {step}, "2": {step}, "3": {step}}}"#);
+    let (repo, out) = run_fork_arm(
+        &root.join("evals"),
+        &script,
+        &[
+            "--no-hint",
+            "--fork",
+            "4",
+            "--legs",
+            "40",
+            "--eval-budget",
+            "10",
+            "--evals-per-leg",
+            "1",
+        ],
+    );
+    assert_run_ok(&out);
+    let used = read_json_file(&repo.join(".nanoflush/state.json"))["evals_used"]
+        .as_u64()
+        .unwrap();
+    assert!((9..=10).contains(&used), "used {used}");
+    fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn fork_flag_refuses_bad_values_without_recording_them() {
+    let root = make_temp_dir("fork-flags");
+    for (extra, message) in [
+        (&["--fork", "1"][..], "--fork must be at least 2"),
+        (
+            &["--fork", "2", "--swarm-mode", "isolated"][..],
+            "--fork needs --swarm-mode greedy",
+        ),
+    ] {
+        let (repo, out) = run_fork_arm(&root, "{}", extra);
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(message), "{stderr}");
+        let state = read_json_file(&repo.join(".nanoflush/state.json"));
+        assert!(state.get("fork_settings").is_none(), "{state}");
+    }
+    fs::remove_dir_all(&root).ok();
+}

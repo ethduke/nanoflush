@@ -40,6 +40,9 @@ pub struct ForkSettings {
     pub rc2: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_every: Option<u32>,
+    /// `--fork K`: synchronized rounds of `K` legs from one frozen seed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evals_per_leg: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -142,6 +145,9 @@ impl ForkSettings {
         }
         if self.rc2 {
             parts.push("RC2".to_owned());
+        }
+        if let Some(branches) = self.fork {
+            parts.push(format!("fork rounds of {branches}"));
         }
         if self.no_hint {
             parts.push("no hint".to_owned());

@@ -1,6 +1,6 @@
 use std::{
     cell::Cell,
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
@@ -24,7 +24,7 @@ use crate::{
         PoolEvalLogger, SavedScore, WorkerEvalServer, WorkerEvalSpec, acquire_leg_checkpoint_lock,
         check_rules_clean, current_unix_ms, evaluate_clean, evaluate_paired, tail_chars,
     },
-    plan::{HintTier, Plan, SwarmMode, TargetChoice, format_score, select_hint_tier},
+    plan::{Direction, HintTier, Plan, SwarmMode, TargetChoice, format_score, select_hint_tier},
     referee::{
         DEFAULT_BASE_PLATEAU_THRESHOLD, RefereeCheckRecord, StretchHintRequest,
         generate_dynamic_stretch_target,
@@ -110,6 +110,9 @@ pub struct LegRecord {
     /// Merge legs only: mechanism label of that second parent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_parent_mechanism: Option<String>,
+    /// `--fork` only: the synchronized round this leg was a branch of (from 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_round: Option<u32>,
 }
 
 /// `--evals-per-leg N` / `--leg-minutes M`: a leg runs to a fixed budget instead of being ended
@@ -239,7 +242,10 @@ pub(crate) struct RunOptions<'a> {
     pub(crate) thinking: Option<&'a str>,
     pub(crate) referee_thinking: Option<&'a str>,
     pub(crate) extra_nc_args: &'a [String],
+    /// Worker slots. With `--fork K` there is one per branch, so this is `K`.
     pub(crate) workers: u32,
+    /// `--fork`: run synchronized rounds, with at most this many branches at the same time.
+    pub(crate) fork_parallel: Option<u32>,
     pub(crate) swarm_mode: SwarmMode,
     pub(crate) seed_dirs: &'a [PathBuf],
     pub(crate) max_legs: Option<u32>,
@@ -321,6 +327,7 @@ struct LegAssignment {
     consecutive_stalls: u32,
     plateau_threshold: u8,
     reserved_cap: NanoUsd,
+    fork_round: Option<u32>,
     /// Evaluations still set aside for this leg's host-side reads (harvest verification and the
     /// paired gate); whatever is left is released when the leg completes.
     eval_reserve: Cell<u64>,
@@ -416,29 +423,41 @@ pub(crate) fn run_research_loop(
     let log_lock = Arc::new(Mutex::new(()));
 
     let mut worker_errors: Vec<Error> = Vec::new();
-    thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(worker_count);
-        for slot_idx in 0..worker_count {
-            let pool_ref = Arc::clone(&pool);
-            let budget_ref = live_budget.clone();
-            let log_ref = Arc::clone(&log_lock);
-            handles.push(scope.spawn(move || {
-                run_worker_slot(
-                    slot_idx,
-                    opts,
-                    plan,
-                    &pool_ref,
-                    budget_ref.as_ref(),
-                    &log_ref,
-                )
-            }));
-        }
-        for handle in handles {
-            if let Ok(Err(err)) = handle.join() {
-                worker_errors.push(err);
+    if let Some(parallel) = opts.fork_parallel {
+        let result = run_fork_rounds(
+            opts,
+            plan,
+            &pool,
+            live_budget.as_ref(),
+            &log_lock,
+            usize::try_from(parallel).unwrap_or(1),
+        );
+        worker_errors.extend(result.err());
+    } else {
+        thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(worker_count);
+            for slot_idx in 0..worker_count {
+                let pool_ref = Arc::clone(&pool);
+                let budget_ref = live_budget.clone();
+                let log_ref = Arc::clone(&log_lock);
+                handles.push(scope.spawn(move || {
+                    run_worker_slot(
+                        slot_idx,
+                        opts,
+                        plan,
+                        &pool_ref,
+                        budget_ref.as_ref(),
+                        &log_ref,
+                    )
+                }));
             }
-        }
-    });
+            for handle in handles {
+                if let Ok(Err(err)) = handle.join() {
+                    worker_errors.push(err);
+                }
+            }
+        });
+    }
 
     {
         let (lock, _) = &*pool;
@@ -753,6 +772,197 @@ fn live_total_budget_cap(opts: &RunOptions<'_>, initial_plan: &Plan) -> Option<N
     opts.total_budget_cap.or(initial_plan.total_budget_usd)
 }
 
+/// `--fork K`: runs rounds of up to `K` legs. All legs of a round are assigned before the first
+/// one starts, so they share one seed, and none is settled before the last one has finished, so
+/// no branch sees a sibling's result. Settling goes from the best verified score down: the best
+/// branch meets the promotion rules first, against the seed they all started from, and the next
+/// one gets its turn only against whatever is then the incumbent.
+///
+/// A round is shorter than `K` when the leg, dollar or evaluation budget cannot pay for all of it.
+fn run_fork_rounds(
+    opts: &RunOptions<'_>,
+    plan: &Plan,
+    pool: &Arc<(Mutex<SharedPool>, Condvar)>,
+    live_budget: Option<&Arc<LivePoolBudget>>,
+    log_lock: &Arc<Mutex<()>>,
+    parallel: usize,
+) -> Result<()> {
+    let snapshot = || {
+        let guard = pool
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let state = &guard.state;
+        let last_round = state.completed_legs.iter().filter_map(|leg| leg.fork_round);
+        (
+            state.incumbent_score,
+            state.total_spent_usd,
+            last_round.max().unwrap_or(0),
+        )
+    };
+    let unit = unit_pad(&plan.unit);
+    loop {
+        let (seed_score, spent, last_round) = snapshot();
+        let round = last_round.saturating_add(1);
+        let mut branches = VecDeque::new();
+        for slot_idx in 0..usize::try_from(opts.workers).unwrap_or(1) {
+            let Some(mut branch) = acquire_next_leg(
+                slot_idx,
+                opts,
+                plan,
+                pool,
+                live_budget.map(Arc::as_ref),
+                log_lock,
+            )?
+            else {
+                break;
+            };
+            branch.fork_round = Some(round);
+            branches.push_back(branch);
+        }
+        let count = branches.len();
+        if count == 0 {
+            return Ok(());
+        }
+        // Branches that run first must not spend what their siblings were promised.
+        if let Some(cap) = live_total_budget_cap(opts, plan) {
+            let share = cap.saturating_sub(spent).nano() / u64::try_from(count).unwrap_or(1);
+            for branch in &mut branches {
+                branch.reserved_cap = branch.reserved_cap.min(NanoUsd::from_nano(share));
+            }
+        }
+        log_line(
+            log_lock,
+            &format!(
+                "fork round {round} · {count} branch(es) from {}{unit}",
+                format_score(seed_score)
+            ),
+        );
+
+        let queue = Mutex::new(branches);
+        let finished = Mutex::new(Vec::with_capacity(count));
+        let next_branch = || {
+            queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pop_front()
+        };
+        thread::scope(|scope| {
+            for _ in 0..parallel.min(count) {
+                scope.spawn(|| {
+                    while let Some(branch) = next_branch() {
+                        let result = execute_branch(opts, plan, &branch, live_budget, log_lock);
+                        finished
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .push((branch, result));
+                    }
+                });
+            }
+        });
+
+        let mut finished = finished
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        finished.sort_by(|(a, a_result), (b, b_result)| {
+            let key = |result: &Result<ExecutedLeg>| {
+                let score = result.as_ref().ok()?.verified_best.as_ref()?.0;
+                Some(match plan.direction {
+                    Direction::Minimize => score,
+                    Direction::Maximize => -score,
+                })
+            };
+            match (key(a_result), key(b_result)) {
+                (Some(x), Some(y)) => x.total_cmp(&y),
+                (x, y) => y.is_some().cmp(&x.is_some()),
+            }
+            .then(a.leg_number.cmp(&b.leg_number))
+        });
+        // Settle every branch even if one failed: the others' work is already paid for.
+        let mut first_error = None;
+        for (branch, result) in finished {
+            if let Err(err) = complete_assigned_leg(
+                opts,
+                plan,
+                pool,
+                live_budget.map(Arc::as_ref),
+                log_lock,
+                &branch,
+                result,
+            ) {
+                first_error.get_or_insert(err);
+            }
+        }
+        log_line(
+            log_lock,
+            &format!(
+                "fork round {round} closed · best = {}{unit}",
+                format_score(snapshot().0)
+            ),
+        );
+        if let Some(err) = first_error {
+            return Err(err);
+        }
+    }
+}
+
+/// Runs one branch, retrying a worker that fails before making progress like an ordinary slot.
+fn execute_branch(
+    opts: &RunOptions<'_>,
+    plan: &Plan,
+    branch: &LegAssignment,
+    live_budget: Option<&Arc<LivePoolBudget>>,
+    log_lock: &Arc<Mutex<()>>,
+) -> Result<ExecutedLeg> {
+    let mut failures = 0_u32;
+    loop {
+        let result = execute_assigned_leg(opts, plan, branch, live_budget, log_lock);
+        match result {
+            Err(err) if is_retryable(&err, failures) => {
+                back_off(branch, &err, &mut failures, log_lock);
+            }
+            other => return other,
+        }
+    }
+}
+
+fn log_line(log_lock: &Arc<Mutex<()>>, text: &str) {
+    let _guard = log_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    drop(writeln!(std::io::stderr(), "nanoflush: {text}"));
+}
+
+fn is_retryable(err: &Error, failures: u32) -> bool {
+    matches!(err, Error::AgentFailed { .. })
+        && failures < MAX_SLOT_RETRY_STREAK
+        && !err
+            .to_string()
+            .contains(&format!("exited with Some({DRAIN_EXIT_CODE})"))
+}
+
+fn back_off(
+    assignment: &LegAssignment,
+    err: &Error,
+    failures: &mut u32,
+    log_lock: &Arc<Mutex<()>>,
+) {
+    let delay_ms = SLOT_RETRY_BACKOFF_MS
+        .get(usize::try_from(*failures).unwrap_or(0))
+        .copied()
+        .unwrap_or(1_500);
+    *failures = failures.saturating_add(1);
+    log_line(
+        log_lock,
+        &format!(
+            "warning: worker slot {:02} leg {:02} failed before making progress ({err}); retrying after {delay_ms}ms [{failures}/{MAX_SLOT_RETRY_STREAK}]",
+            assignment.island_idx + 1,
+            assignment.leg_number
+        ),
+    );
+    thread::sleep(Duration::from_millis(delay_ms));
+}
+
 fn run_worker_slot(
     slot_idx: usize,
     opts: &RunOptions<'_>,
@@ -787,30 +997,8 @@ fn run_worker_slot(
             Ok(()) => {
                 consecutive_failures = 0;
             }
-            Err(err @ Error::AgentFailed { .. })
-                if consecutive_failures < MAX_SLOT_RETRY_STREAK
-                    && !err
-                        .to_string()
-                        .contains(&format!("exited with Some({DRAIN_EXIT_CODE})")) =>
-            {
-                let delay_ms = SLOT_RETRY_BACKOFF_MS
-                    .get(usize::try_from(consecutive_failures).unwrap_or(0))
-                    .copied()
-                    .unwrap_or(1_500);
-                consecutive_failures = consecutive_failures.saturating_add(1);
-                {
-                    let _lguard = log_lock
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let mut stderr = std::io::stderr();
-                    drop(writeln!(
-                        stderr,
-                        "nanoflush: warning: worker slot {:02} leg {:02} failed before making progress ({err}); retrying after {delay_ms}ms [{consecutive_failures}/{MAX_SLOT_RETRY_STREAK}]",
-                        slot_idx + 1,
-                        assignment.leg_number
-                    ));
-                }
-                thread::sleep(Duration::from_millis(delay_ms));
+            Err(err) if is_retryable(&err, consecutive_failures) => {
+                back_off(&assignment, &err, &mut consecutive_failures, log_lock);
             }
             Err(err) => return Err(err),
         }
@@ -919,6 +1107,9 @@ fn acquire_next_leg(
 
         let reserved_cap = match budget_decision {
             BudgetGrant::Exhausted => return Ok(None),
+            // A fork round is assigned in one go before any of its legs runs: nothing would
+            // ever wake this wait, so the round starts with the branches it already has.
+            BudgetGrant::WaitForInflight if opts.fork_parallel.is_some() => return Ok(None),
             BudgetGrant::WaitForInflight => {
                 guard = cvar
                     .wait(guard)
@@ -928,7 +1119,9 @@ fn acquire_next_leg(
             BudgetGrant::Grant(cap) => cap,
         };
 
-        if opts.swarm_mode == SwarmMode::Greedy {
+        // Fork rounds never promote mid-round. Their assigned legs also have no checkpoint folder
+        // yet, and looking for one would wait out the checkpoint lock's timeout per sibling.
+        if opts.swarm_mode == SwarmMode::Greedy && opts.fork_parallel.is_none() {
             if guard.verifying_inflight > 0 {
                 guard = cvar
                     .wait(guard)
@@ -958,7 +1151,7 @@ fn acquire_next_leg(
         // back when they complete, so wait for those before giving up.
         let host_reserve = leg_host_eval_reserve(opts);
         if !opts.eval_meter.reserve(host_reserve, 1) {
-            if guard.inflight_workers > 0 {
+            if guard.inflight_workers > 0 && opts.fork_parallel.is_none() {
                 guard = cvar
                     .wait(guard)
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1370,6 +1563,7 @@ fn build_slot_assignment(
                 consecutive_stalls: wave_stalls,
                 plateau_threshold: threshold,
                 reserved_cap,
+                fork_round: None,
                 eval_reserve: Cell::new(0),
             }
         }
@@ -1386,6 +1580,7 @@ fn build_slot_assignment(
                 consecutive_stalls: isl.consecutive_stalls,
                 plateau_threshold: threshold,
                 reserved_cap,
+                fork_round: None,
                 eval_reserve: Cell::new(0),
             }
         }
@@ -1975,6 +2170,7 @@ fn complete_assigned_leg(
             && !improved_island
             && !improved_global,
         rules_rejected: !rules_ok,
+        fork_round: assignment.fork_round,
     };
 
     guard.state.completed_legs.push(record.clone());
