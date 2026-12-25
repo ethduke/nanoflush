@@ -46,6 +46,9 @@ pub struct ForkSettings {
     /// `--fork-solo N`: one session with `N` times the session limits after every fork round.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork_solo: Option<u32>,
+    /// `--fork-keep-context`: every session continues the leader's instead of a cleared chat.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fork_keep_context: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evals_per_leg: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -129,6 +132,18 @@ impl ForkSettings {
                 "--fork-solo requires --fork K (it runs between fork rounds)".to_owned(),
             ));
         }
+        if self.fork_keep_context && self.fork.is_none() {
+            return Err(Error::Usage(
+                "--fork-keep-context requires --fork K (it is how the branches start)".to_owned(),
+            ));
+        }
+        if self.fork_keep_context && self.rc2 {
+            return Err(Error::Usage(
+                "--fork-keep-context cannot be combined with --rc2 (RC2 hands unfinished edits to \
+                 a fresh session)"
+                    .to_owned(),
+            ));
+        }
         if self.merge_every.is_some() && !self.archive {
             return Err(Error::Usage(
                 "--merge-every requires --archive (merge parents come from the archive)".to_owned(),
@@ -159,6 +174,9 @@ impl ForkSettings {
         }
         if let Some(factor) = self.fork_solo {
             parts.push(format!("solo phase of {factor}x"));
+        }
+        if self.fork_keep_context {
+            parts.push("context kept".to_owned());
         }
         if self.no_hint {
             parts.push("no hint".to_owned());

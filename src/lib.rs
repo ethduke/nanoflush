@@ -26,6 +26,7 @@ pub(crate) mod cli;
 pub mod cost;
 pub mod error;
 pub mod eval;
+mod lineage;
 pub mod plan;
 pub(crate) mod rc2;
 pub mod referee;

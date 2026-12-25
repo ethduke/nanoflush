@@ -5253,3 +5253,170 @@ fn fork_solo_keeps_its_share_of_the_dollar_budget() {
     assert!((3.5..=4.0).contains(&spent), "spent {spent}\n{stderr}");
     fs::remove_dir_all(&root).ok();
 }
+
+/// Follows the real client: a session belongs to one workspace path, and a turn that was killed
+/// is finished on stderr before the new prompt.
+const LINEAGE_MOCK: &str = r#"#!/usr/bin/env python3
+import json, os, pathlib, re, subprocess, sys, time
+args = sys.argv[1:]
+work = args[args.index("-C") + 1]
+os.chdir(work)
+prompt = sys.stdin.read()
+dump = pathlib.Path(os.environ["NANOFLUSH_TEST_DUMP"])
+n = len(list(dump.glob("leg-*")))
+def emit(kind, payload, out=sys.stdout):
+    print(json.dumps({"protocol_version": 1, "request_id": "r", "seq": 1, "type": kind, "payload": payload}), file=out, flush=True)
+def call(cost, out=sys.stdout):
+    emit("model.call.completed", {"call_index": 1, "model": "claude-opus-5-5", "usage": {"input_tokens": 500, "output_tokens": 50, "cost": cost}}, out)
+sessions = pathlib.Path(os.environ["NANOCODE_HOME"]) / "sessions"
+sessions.mkdir(exist_ok=True)
+resumed = "--resume" in args
+sid = args[args.index("--resume") + 1] if resumed else f"s{n}"
+log = sessions / f"{sid}.json"
+if resumed:
+    session = json.loads(log.read_text())
+    if session["workspace"] != work:
+        sys.exit("an active agent session cannot change workspace")
+else:
+    session = {"workspace": work, "history": [], "pending": False}
+seed = int(re.search(r"return (\d+)\s*$", open("solver.py").read()).group(1))
+(dump / f"leg-{n:02}").write_text(json.dumps({"resumed": resumed, "history": session["history"], "seed": seed, "prompt": prompt,
+    "scratch": sorted(p.name for p in pathlib.Path(".").glob("note-*")), "sessions": len(list(sessions.iterdir())) }))
+if session["pending"]:
+    call(0.10, sys.stderr)
+    emit("run.completed", {"status": "completed", "cost_usd": 0.10}, sys.stderr)
+    time.sleep(0.3)
+session["history"].append(n)
+session["pending"] = True
+log.write_text(json.dumps(session))
+pathlib.Path(f"note-{n}").write_text("scratch")
+emit("input.accepted", {"session_id": sid, "turn_id": "t", "item_id": "i", "kind": "prompt"})
+call(0.25)
+cycles = json.loads(os.environ["NANOFLUSH_TEST_SCRIPT"])[n]
+open("solver.py", "w").write(f"def answer():\n    return 42\n\ndef cycles():\n    return {cycles}\n")
+subprocess.run(["nanoclimb-eval"], capture_output=True)
+time.sleep(60)
+"#;
+
+fn run_lineage_arm(root: &Path, script: &str, extra: &[&str]) -> (PathBuf, std::process::Output) {
+    fs::create_dir_all(root.join("dump")).expect("create lineage dump");
+    let repo = root.join("repo");
+    if !repo.is_dir() {
+        stage_sample_repo(root);
+    }
+    let mock = root.join("mock_lineage.py");
+    write_executable(&mock, LINEAGE_MOCK);
+    let out = Command::new(env!("CARGO_BIN_EXE_nanoflush"))
+        .env("NANOFLUSH_TEST_SCRIPT", script)
+        .env("NANOFLUSH_TEST_DUMP", root.join("dump"))
+        .args([
+            "--cd",
+            repo.to_str().unwrap(),
+            "--nc",
+            mock.to_str().unwrap(),
+        ])
+        .args(["--keep", "solver.py", "--eval", SAMPLE_EVAL, "--min"])
+        .args(["--unit", "cycles", "--no-hint", "--evals-per-leg", "1"])
+        .args(extra)
+        .arg("Minimize cycles")
+        .output()
+        .expect("run lineage arm");
+    (repo, out)
+}
+
+#[test]
+fn fork_keep_context_continues_the_winners_session_and_counts_interrupted_turns() {
+    let root = make_temp_dir("fork-keep-context");
+    let rules = ["--fork", "2", "--fork-solo", "1", "--fork-keep-context"];
+    // Leg 1 wins round 1. The solo leg makes things worse but stays the leader. Leg 3 wins round 2.
+    let script = "[800, 700, 900, 600, 650, 500]";
+    let (_, out) = run_lineage_arm(&root, script, &[&rules[..], &["--legs", "3"]].concat());
+    assert_run_ok(&out);
+    // The second half is a resumed run: the leader's session outlives the process.
+    let (repo, out) = run_lineage_arm(&root, script, &[&rules[..], &["--legs", "3"]].concat());
+    assert_run_ok(&out);
+
+    let leg = |n: u32| read_json_file(&root.join(format!("dump/leg-{n:02}")));
+    let expected = [
+        (serde_json::json!([]), 1000),
+        (serde_json::json!([]), 1000),
+        (serde_json::json!([1]), 700),
+        (serde_json::json!([1, 2]), 900),
+        (serde_json::json!([1, 2]), 900),
+        (serde_json::json!([1, 2, 3]), 600),
+    ];
+    for (n, (history, seed)) in (0..).zip(&expected) {
+        let seen = leg(n);
+        assert_eq!(&seen["history"], history, "leg {n} conversation");
+        assert_eq!(seen["seed"], *seed, "leg {n} files match its conversation");
+        assert_eq!(seen["resumed"], n >= 2);
+        let scratch: Vec<_> = history
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|turn| format!("note-{turn}"))
+            .collect();
+        assert_eq!(seen["scratch"], serde_json::json!(scratch));
+        let prompt = seen["prompt"].as_str().unwrap();
+        assert_eq!(prompt.contains("still active"), n >= 2, "{prompt}");
+        assert!(prompt.contains("this session ends after 1 evaluations"));
+    }
+    let (_, legs) = read_history(&repo);
+    for (n, record) in legs.iter().enumerate() {
+        assert_eq!(
+            record["fork_kept_context"].as_bool().unwrap_or(false),
+            n >= 2
+        );
+        // 0.25 for its own call, plus 0.10 for the turn the kill had interrupted.
+        let spent: f64 = record["spent_usd"].as_str().unwrap().parse().unwrap();
+        let expected = if n >= 2 { 0.35 } else { 0.25 };
+        assert!((spent - expected).abs() < 1e-9, "leg {n} spent {spent}");
+    }
+    assert_eq!(read_status_json(&repo)["incumbent_score"], 500.0);
+    let scratch = repo.join(".nanoflush/scratch");
+    let left: Vec<_> = fs::read_dir(scratch)
+        .map(|dir| dir.flatten().map(|item| item.file_name()).collect())
+        .unwrap_or_default();
+    assert!(left.is_empty(), "left behind: {left:?}");
+    fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn a_round_without_a_winner_keeps_the_leaders_session() {
+    let root = make_temp_dir("fork-keep-no-winner");
+    let (_, out) = run_lineage_arm(
+        &root,
+        "[700, 800, 900, 950, 600]",
+        &["--fork", "2", "--fork-keep-context", "--legs", "5"],
+    );
+    assert_run_ok(&out);
+    let history =
+        |n: u32| read_json_file(&root.join(format!("dump/leg-{n:02}")))["history"].clone();
+    for n in 2..5 {
+        assert_eq!(history(n), serde_json::json!([0]), "leg {n}");
+    }
+    fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn fork_keep_context_refuses_what_it_cannot_do() {
+    let root = make_temp_dir("fork-keep-refused");
+    for (extra, reason) in [
+        (&["--fork-keep-context"][..], "requires --fork K"),
+        (
+            &["--fork-keep-context", "--fork", "2", "--workers", "2"],
+            "one branch at a time",
+        ),
+        (
+            &["--fork-keep-context", "--fork", "2", "--rc2"],
+            "cannot be combined with --rc2",
+        ),
+    ] {
+        let (_, out) = run_lineage_arm(&root, "[]", extra);
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(reason), "{stderr}");
+    }
+    assert!(fs::read_dir(root.join("dump")).unwrap().next().is_none());
+    fs::remove_dir_all(&root).ok();
+}

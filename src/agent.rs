@@ -32,6 +32,15 @@ const TERMINAL_EXIT_POLL_MS: u64 = 25;
 const STDERR_DRAIN_WAIT_MS: u64 = 20;
 const STDERR_TAIL_MAX: usize = 1_000;
 
+/// One line of the agent's output.
+enum AgentLine {
+    Stdout(String),
+    /// A session killed in the middle of a turn finishes that turn first when it is resumed, and
+    /// reports it on stderr. Those model calls cost money like any other.
+    InterruptedTurn(String),
+    StdoutClosed,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum StopReason {
     Completed,
@@ -256,7 +265,11 @@ pub(crate) fn run_agent_turn(req: &mut AgentTurnRequest<'_, '_, '_>) -> Result<A
             drop(stdin.write_all(&prompt_bytes));
         });
     }
-    let (tx, rx) = mpsc::sync_channel::<String>(STDOUT_CHANNEL_CAPACITY);
+    let (tx, rx) = mpsc::sync_channel::<AgentLine>(STDOUT_CHANNEL_CAPACITY);
+    let interrupted_tx = req
+        .resume_session_id
+        .is_some_and(|val| !val.is_empty())
+        .then(|| tx.clone());
     let stdout_pipe = child.stdout.take();
     thread::spawn(move || {
         let Some(pipe) = stdout_pipe else {
@@ -264,10 +277,11 @@ pub(crate) fn run_agent_turn(req: &mut AgentTurnRequest<'_, '_, '_>) -> Result<A
         };
         let reader = BufReader::new(pipe);
         for line in reader.lines().map_while(std::result::Result::ok) {
-            if tx.send(line).is_err() {
-                break;
+            if tx.send(AgentLine::Stdout(line)).is_err() {
+                return;
             }
         }
+        drop(tx.send(AgentLine::StdoutClosed));
     });
     let stderr_buf = Arc::new(Mutex::new(String::new()));
     let stderr_buf_writer = Arc::clone(&stderr_buf);
@@ -277,10 +291,14 @@ pub(crate) fn run_agent_turn(req: &mut AgentTurnRequest<'_, '_, '_>) -> Result<A
             return;
         };
         let mut buf = [0_u8; 4_096];
+        let mut unfinished_line = Vec::new();
         loop {
             match pipe.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
+                    if let Some(tx) = &interrupted_tx {
+                        forward_event_lines(&mut unfinished_line, &buf[..n], tx);
+                    }
                     let chunk = String::from_utf8_lossy(&buf[..n]);
                     let mut guard = stderr_buf_writer
                         .lock()
@@ -310,6 +328,24 @@ pub(crate) fn run_agent_turn(req: &mut AgentTurnRequest<'_, '_, '_>) -> Result<A
         stderr_tail,
         exit_code,
     })
+}
+
+/// Sends the complete JSON lines in `chunk` on; anything else on stderr is only a diagnostic.
+fn forward_event_lines(
+    unfinished_line: &mut Vec<u8>,
+    chunk: &[u8],
+    tx: &mpsc::SyncSender<AgentLine>,
+) {
+    for part in chunk.split_inclusive(|byte| *byte == b'\n') {
+        unfinished_line.extend_from_slice(part);
+        if part.ends_with(b"\n") {
+            let line = String::from_utf8_lossy(unfinished_line).trim().to_owned();
+            unfinished_line.clear();
+            if line.starts_with('{') {
+                drop(tx.send(AgentLine::InterruptedTurn(line)));
+            }
+        }
+    }
 }
 
 fn build_exec_command(req: &AgentTurnRequest<'_, '_, '_>) -> Command {
@@ -398,7 +434,7 @@ fn open_optional_log(path: Option<&Path>) -> Result<Option<std::fs::File>> {
 
 fn pump_events(
     child: &mut std::process::Child,
-    rx: &mpsc::Receiver<String>,
+    rx: &mpsc::Receiver<AgentLine>,
     req: &mut AgentTurnRequest<'_, '_, '_>,
     started: Instant,
     mut log_file: Option<&mut std::fs::File>,
@@ -407,11 +443,18 @@ fn pump_events(
     let deadline = Duration::from_secs(req.timeout_secs);
     loop {
         match rx.recv_timeout(Duration::from_millis(POLL_TIMEOUT_MS)) {
-            Ok(line) => {
+            Ok(event @ (AgentLine::Stdout(_) | AgentLine::InterruptedTurn(_))) => {
+                let (AgentLine::Stdout(line) | AgentLine::InterruptedTurn(line)) = &event else {
+                    continue;
+                };
                 if let Some(file) = log_file.as_deref_mut() {
                     drop(writeln!(file, "{line}"));
                 }
-                telemetry.observe_json_line(&line);
+                if matches!(event, AgentLine::Stdout(_)) {
+                    telemetry.observe_json_line(line);
+                } else {
+                    telemetry.observe_interrupted_turn_line(line);
+                }
                 if exceeded_cost_cap(req, &telemetry) {
                     terminate_process_group(child);
                     return Ok((StopReason::BudgetReached, telemetry, None));
@@ -441,7 +484,7 @@ fn pump_events(
                     return Ok((StopReason::BudgetReached, telemetry, None));
                 }
             }
-            Err(RecvTimeoutError::Disconnected) => {
+            Ok(AgentLine::StdoutClosed) | Err(RecvTimeoutError::Disconnected) => {
                 let status = child
                     .wait()
                     .map_err(|err| Error::io("wait nanocode exec", req.nc_bin, err))?;

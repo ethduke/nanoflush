@@ -1,5 +1,5 @@
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::{HashSet, VecDeque},
     fs::{self, OpenOptions},
     io::Write,
@@ -24,6 +24,7 @@ use crate::{
         PoolEvalLogger, SavedScore, WorkerEvalServer, WorkerEvalSpec, acquire_leg_checkpoint_lock,
         check_rules_clean, current_unix_ms, evaluate_clean, evaluate_paired, tail_chars,
     },
+    lineage,
     plan::{Direction, HintTier, Plan, SwarmMode, TargetChoice, format_score, select_hint_tier},
     referee::{
         DEFAULT_BASE_PLATEAU_THRESHOLD, RefereeCheckRecord, StretchHintRequest,
@@ -116,6 +117,9 @@ pub struct LegRecord {
     /// `--fork-solo` only: `true` for the solo session that followed that round.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fork_solo: bool,
+    /// `--fork-keep-context` only: `true` when the leg continued the leader's session.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fork_kept_context: bool,
 }
 
 /// `--evals-per-leg N` / `--leg-minutes M`: a leg runs to a fixed budget instead of being ended
@@ -237,6 +241,7 @@ impl RunState {
 }
 
 #[derive(Clone, Debug)]
+#[expect(clippy::struct_excessive_bools, reason = "independent CLI switches")]
 pub(crate) struct RunOptions<'a> {
     pub(crate) workspace: &'a Path,
     pub(crate) state_dir: &'a Path,
@@ -251,6 +256,8 @@ pub(crate) struct RunOptions<'a> {
     pub(crate) fork_parallel: Option<u32>,
     /// `--fork-solo`: session limits of the solo phase after each round, as a multiple.
     pub(crate) fork_solo: Option<u32>,
+    /// `--fork-keep-context`: sessions continue the leader's session instead of a cleared chat.
+    pub(crate) fork_keep_context: bool,
     pub(crate) swarm_mode: SwarmMode,
     pub(crate) seed_dirs: &'a [PathBuf],
     pub(crate) max_legs: Option<u32>,
@@ -359,6 +366,9 @@ struct StagedLeg<'a> {
     kit_files: Option<Vec<String>>,
     eval_control: Arc<LegEvalControl>,
     merge_parent: Option<MergeParent>,
+    /// The leg continues the leader's session (`--fork-keep-context`).
+    kept_context: bool,
+    session_id: RefCell<Option<String>>,
 }
 
 pub(crate) fn load_or_init_state(
@@ -905,6 +915,7 @@ fn run_fork_rounds(
             }
             .then(a.leg_number.cmp(&b.leg_number))
         });
+        let legs: Vec<u32> = finished.iter().map(|(leg, _)| leg.leg_number).collect();
         // Settle every branch even if one failed: the others' work is already paid for.
         let mut first_error = None;
         for (branch, result) in finished {
@@ -919,6 +930,20 @@ fn run_fork_rounds(
             ) {
                 first_error.get_or_insert(err);
             }
+        }
+        if opts.fork_keep_context {
+            // Without a promoted branch the leader's own session goes on.
+            let winner = pool
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .state
+                .completed_legs
+                .iter()
+                .rev()
+                .find(|leg| leg.fork_round == Some(round) && leg.improved_incumbent)
+                .map(|leg| leg.leg);
+            lineage::settle(opts.state_dir, &legs, winner)?;
         }
         log_line(
             log_lock,
@@ -980,6 +1005,9 @@ fn run_solo_phase(
     };
     let result = execute_branch(&solo_opts, plan, &leg, live_budget, log_lock);
     complete_assigned_leg(&solo_opts, plan, pool, budget, log_lock, &leg, result)?;
+    if opts.fork_keep_context {
+        lineage::settle(opts.state_dir, &[leg.leg_number], Some(leg.leg_number))?;
+    }
     Ok(true)
 }
 
@@ -1691,6 +1719,7 @@ struct ExecutedLeg {
     kit_files: Option<u32>,
     worker_evals: Option<u32>,
     merge_parent: Option<MergeParent>,
+    kept_context: bool,
 }
 
 fn execute_assigned_leg(
@@ -1752,6 +1781,7 @@ fn execute_assigned_leg(
                 kit_files: None,
                 worker_evals: None,
                 merge_parent: None,
+                kept_context: false,
             });
         }
     }
@@ -1769,6 +1799,7 @@ fn execute_assigned_leg(
             kit_files: None,
             worker_evals: None,
             merge_parent: None,
+            kept_context: false,
         });
     }
     let island_id = u32::try_from(assignment.island_idx + 1).unwrap_or(u32::MAX);
@@ -1846,7 +1877,24 @@ fn execute_assigned_leg(
             eprintln!("nanoflush: could not save the unfinished attempt: {error}");
         }
     }
+    let saved_lineage = match staged.session_id.borrow().as_deref() {
+        Some(session_id) if opts.fork_keep_context && exec_res.is_ok() => lineage::save(
+            opts.state_dir,
+            assignment.leg_number,
+            &staged.work_dir,
+            &staged.isolated_home,
+            session_id,
+        ),
+        _ => Ok(()),
+    };
     drop(remove_tree_force(&staged.leg_root));
+    if let Err(error) = saved_lineage {
+        // The leg's result still counts; only its conversation cannot be continued.
+        eprintln!(
+            "nanoflush: could not keep the session of leg {:02}: {error}",
+            assignment.leg_number
+        );
+    }
 
     let (worker_and_ref_spent, stop_reason, referee_checks, turns) = match exec_res {
         Ok(ok) => ok,
@@ -1875,6 +1923,7 @@ fn execute_assigned_leg(
         worker_evals: (opts.leg_budget.is_some() || opts.eval_meter.cap().is_some())
             .then(|| u32::try_from(staged.eval_control.worker_evals()).unwrap_or(u32::MAX)),
         merge_parent: staged.merge_parent,
+        kept_context: staged.kept_context,
     })
 }
 
@@ -2251,6 +2300,7 @@ fn complete_assigned_leg(
         rules_rejected: !rules_ok,
         fork_round: assignment.fork_round,
         fork_solo: assignment.fork_solo,
+        fork_kept_context: executed.kept_context,
     };
 
     guard.state.completed_legs.push(record.clone());
@@ -2698,9 +2748,11 @@ fn stage_clean_leg<'a>(
     let (hint_tier, target, merge_parent) = setup;
     let state_dir = opts.state_dir;
     let base_dir = state_dir.join("base");
-    let leg_root = state_dir
-        .join("scratch")
-        .join(format!("leg-{:04}", assignment.leg_number));
+    let leg_root = state_dir.join("scratch").join(if opts.fork_keep_context {
+        lineage::LINEAGE_LEG_DIR.to_owned()
+    } else {
+        format!("leg-{:04}", assignment.leg_number)
+    });
     let host_leg_dir = state_dir
         .join("scratch")
         .join(format!("host-leg-{:04}", assignment.leg_number));
@@ -2713,6 +2765,13 @@ fn stage_clean_leg<'a>(
     let home_root = leg_root.join("agent_home");
     copy_clean_tree(&base_dir, &work_dir, None)?;
     overlay_keep_files(&assignment.seed_dir, &work_dir, &plan.keep)?;
+    let isolated_home = stage_isolated_agent_home(&home_root)?;
+    // The leader's own files, not the best ones: the conversation describes the former.
+    let leader_session = if opts.fork_keep_context {
+        lineage::restore(state_dir, &work_dir, &isolated_home)?
+    } else {
+        None
+    };
     let unfinished = island_dir(state_dir, pool_logger.island).join("unfinished");
     let has_draft = opts.swarm.rc2 && unfinished.is_dir();
     let mut failed_attempt = None;
@@ -2758,7 +2817,6 @@ fn stage_clean_leg<'a>(
     let kit_files = (opts.kit_dir.is_some() || !kit_extras.is_empty())
         .then(|| stage_readonly_kit(opts.kit_dir, &work_dir.join(KIT_DIR_NAME), &kit_extras))
         .transpose()?;
-    let isolated_home = stage_isolated_agent_home(&home_root)?;
 
     let spec = WorkerEvalSpec {
         keep: plan.keep.clone(),
@@ -2817,6 +2875,8 @@ fn stage_clean_leg<'a>(
         kit_files,
         eval_control,
         merge_parent,
+        kept_context: leader_session.is_some(),
+        session_id: RefCell::new(leader_session),
     })
 }
 
@@ -2900,6 +2960,13 @@ fn execute_single_leg_turn(
             initial_prompt.push_str(crate::rc2::PIVOT);
         }
     }
+    if ctx.kept_context {
+        // The conversation already holds the task; only the limits of this session are new.
+        WORKER_CONTINUATION_PROMPT.clone_into(&mut initial_prompt);
+        if let Some(budget) = opts.leg_budget {
+            initial_prompt.push_str(&build_budget_prompt_block(budget, false));
+        }
+    }
     let fixed_budget = opts.leg_budget.is_some();
     let timeout_label = if opts
         .leg_budget
@@ -2918,7 +2985,7 @@ fn execute_single_leg_turn(
 
     let mut cumulative_worker_spent = NanoUsd::ZERO;
     let mut cumulative_telemetry_elapsed = 0.0_f64;
-    let mut session_id: Option<String> = None;
+    let mut session_id: Option<String> = ctx.session_id.borrow().clone();
     let mut turns_executed: u32 = 0;
 
     let stop_reason = loop {
@@ -2939,7 +3006,7 @@ fn execute_single_leg_turn(
         } else {
             initial_prompt.as_str()
         };
-        let resume_arg = if is_resumed_turn {
+        let resume_arg = if is_resumed_turn || ctx.kept_context {
             session_id.as_deref()
         } else {
             None
@@ -2987,6 +3054,7 @@ fn execute_single_leg_turn(
             && let Some(sid) = outcome.telemetry.session_id().filter(|s| !s.is_empty())
         {
             session_id = Some(sid.to_owned());
+            ctx.session_id.borrow_mut().clone_from(&session_id);
         }
         if ref_state.last_observed_model.is_none()
             && let Some(obs) = outcome.telemetry.observed_model()

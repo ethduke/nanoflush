@@ -182,6 +182,8 @@ pub struct TurnTelemetry {
     last_cache_ttl_1h: bool,
     estimated_calls_cost: NanoUsd,
     reported_turn_cost: Option<NanoUsd>,
+    /// Cost of an interrupted turn the agent finished before the one it was asked for.
+    interrupted_turn_cost: NanoUsd,
     live_context_tokens: u64,
     model_calls: u32,
     tool_calls: u32,
@@ -208,6 +210,7 @@ impl TurnTelemetry {
             last_cache_ttl_1h: false,
             estimated_calls_cost: NanoUsd::ZERO,
             reported_turn_cost: None,
+            interrupted_turn_cost: NanoUsd::ZERO,
             live_context_tokens: 0,
             model_calls: 0,
             tool_calls: 0,
@@ -230,10 +233,11 @@ impl TurnTelemetry {
     }
 
     pub const fn cost(&self) -> NanoUsd {
-        match self.reported_turn_cost {
+        let this_turn = match self.reported_turn_cost {
             Some(reported) => reported,
             None => self.estimated_calls_cost,
-        }
+        };
+        self.interrupted_turn_cost.saturating_add(this_turn)
     }
 
     pub const fn live_context_tokens(&self) -> u64 {
@@ -307,6 +311,18 @@ impl TurnTelemetry {
         };
         let payload = event.get("payload").unwrap_or(&Value::Null);
         self.apply_event(kind, payload);
+    }
+
+    /// Counts an event of an interrupted turn. The end of that turn is not the end of the run: the
+    /// agent goes on to the prompt it was given.
+    pub fn observe_interrupted_turn_line(&mut self, line: &str) {
+        self.observe_json_line(line);
+        if self.terminal_status.take().is_some() {
+            self.interrupted_turn_cost = self.cost();
+            self.estimated_calls_cost = NanoUsd::ZERO;
+            self.reported_turn_cost = None;
+            self.run_error = None;
+        }
     }
 
     fn apply_event(&mut self, kind: &str, payload: &Value) {

@@ -29,11 +29,12 @@ const DEFAULT_SOLO_LEGS: u32 = 5;
 const DEFAULT_EVAL_TIMEOUT_SECS: u64 = 300;
 const DEFAULT_LEG_TIMEOUT_SECS: u64 = 7_200;
 
-const BOOLEAN_FLAGS: [&str; 19] = [
+const BOOLEAN_FLAGS: [&str; 20] = [
     "change-rules",
     "verifier",
     "archive",
     "rc2",
+    "fork-keep-context",
     "no-hint",
     "help",
     "version",
@@ -99,6 +100,8 @@ options:
       --fork-solo N                [nanoflush] with --fork: after each round, one worker continues alone from the best file in a single
                                    session with N times the limits (--evals-per-leg, --leg-minutes, --leg-timeout, --leg-usd).
                                    It counts as one leg. Set --evals-per-leg or --leg-minutes, or it ends at the first wrap-up
+      --fork-keep-context          [nanoflush] with --fork: no flush. Every branch and solo session continues the leader's files and
+                                   conversation. Sessions share one folder, so branches run one at a time
       --kit DIR                    [nanoflush] copy DIR read-only into every fresh leg workspace as kit/ and mention it in the worker prompt
       --evals-per-leg N            [nanoflush] fixed leg budget: a leg ends once the worker has used N evaluations (implies --no-referee;
                                    a worker that wraps up early is resumed until the budget is used up)
@@ -448,6 +451,7 @@ const fn init_and_auto_allowed_bools() -> &'static [&'static str] {
         "verifier",
         "archive",
         "rc2",
+        "fork-keep-context",
         "no-hint",
         "hint-first-leg",
         "direct-tools",
@@ -466,6 +470,7 @@ const fn run_allowed_bools() -> &'static [&'static str] {
         "verifier",
         "archive",
         "rc2",
+        "fork-keep-context",
         "no-hint",
         "hint-first-leg",
         "direct-tools",
@@ -658,7 +663,11 @@ fn execute_legs(
     };
     // Before the rules are recorded, so a refused command leaves no trace in state.json.
     if parsed.one("fork")?.is_some() {
-        check_fork_mode(swarm_mode)?;
+        check_fork_mode(
+            swarm_mode,
+            parsed.flag("fork-keep-context"),
+            explicit_workers,
+        )?;
     }
     let seed_dirs: Vec<PathBuf> = parsed
         .many("seed-dir")
@@ -696,13 +705,17 @@ fn execute_legs(
             .map_err(|err| Error::io("write rules summary", Path::new("stderr"), err))?;
     }
     if settings.fork.is_some() {
-        check_fork_mode(swarm_mode)?;
+        check_fork_mode(swarm_mode, settings.fork_keep_context, explicit_workers)?;
     }
     // Every branch of a round owns a slot, even when fewer of them run at the same time.
     let workers = settings.fork.or(explicit_workers).unwrap_or(1);
-    let fork_parallel = settings
-        .fork
-        .map(|branches| explicit_workers.unwrap_or(branches).min(branches));
+    let fork_parallel = settings.fork.map(|branches| {
+        if settings.fork_keep_context {
+            1
+        } else {
+            explicit_workers.unwrap_or(branches).min(branches)
+        }
+    });
     let max_legs = match (explicit_legs, total_budget_cap) {
         (Some(n), _) => Some(n),
         (None, Some(_)) => None,
@@ -751,6 +764,7 @@ fn execute_legs(
             workers,
             fork_parallel,
             fork_solo: settings.fork_solo,
+            fork_keep_context: settings.fork_keep_context,
             swarm_mode,
             seed_dirs: &seed_dirs,
             max_legs,
@@ -782,7 +796,18 @@ fn execute_legs(
     )
 }
 
-fn check_fork_mode(swarm_mode: SwarmMode) -> Result<()> {
+fn check_fork_mode(
+    swarm_mode: SwarmMode,
+    keep_context: bool,
+    explicit_workers: Option<u32>,
+) -> Result<()> {
+    if keep_context && explicit_workers.is_some_and(|workers| workers > 1) {
+        return Err(Error::Usage(
+            "--fork-keep-context runs one branch at a time: a saved session only resumes in the \
+             folder it was started in. Use --workers 1 or leave it out"
+                .to_owned(),
+        ));
+    }
     if swarm_mode == SwarmMode::Isolated {
         return Err(Error::Usage(
             "--fork needs --swarm-mode greedy: every branch of a round starts from the shared best"
@@ -871,6 +896,7 @@ fn fork_settings_from_flags(parsed: &ParsedArgs) -> Result<ForkSettings> {
         merge_every,
         fork,
         fork_solo,
+        fork_keep_context: parsed.flag("fork-keep-context"),
         evals_per_leg,
         leg_minutes,
         eval_budget,
