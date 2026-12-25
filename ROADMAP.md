@@ -21,6 +21,7 @@ fork flag set, behaviour is upstream's.
 | One switch per method | `--method fork-and-flush`, `--method swarm-evolve` | `settings.rs` `ForkSettings::expand_presets`; `cli.rs` `fork_settings_from_flags` |
 | Synchronized fork rounds | `--fork K` | `runner.rs` `run_fork_rounds`, `execute_branch`; `cli.rs` `check_fork_mode` |
 | Solo phase between fork rounds | `--fork-solo N` | `runner.rs` `run_solo_phase` |
+| Forks that keep the conversation | `--fork-keep-context` | `lineage.rs`; `runner.rs` `stage_clean_leg`; `agent.rs` `AgentLine::InterruptedTurn` |
 | Rules recorded and kept across resumes | `--change-rules` | `settings.rs`; `cli.rs` `resolve_fork_settings`; `runner.rs` `RunState::fork_settings` |
 | Evaluator noise measured, not guessed | `--noise-reads N` | `runner.rs` `calibrate_noise`, `NoiseEstimate` |
 | Something noisy to test against | — | `examples/toy-schedule-noisy` |
@@ -85,6 +86,22 @@ stays the single screen read. What is left:
   the round.
 - Greedy mode only. `fork_round` in `state.json` and `history.jsonl` groups the legs of a round,
   listed from the best verified score down.
+
+### Known limits of `--fork-keep-context`
+
+It exists for the fork-only arm of an ablation, not as a better way to search.
+
+- **One branch at a time.** nanocode ties a session to the absolute path of its workspace and
+  checksums the session log, so a copy cannot be resumed in another folder. All sessions of the run
+  use `scratch/leg-lineage`, and `.nanoflush/lineage` holds the leader's files and session log.
+- **Sessions continue the leader's files, not the best file.** The conversation describes the
+  former. They differ when the last edit was worse, or was not evaluated.
+- **A round without an improvement keeps the old leader.** The solo session always becomes the
+  leader, even if it improved nothing.
+- **An interrupted turn is finished first.** A session killed at its limit completes that turn when
+  it is resumed, before it reads the new prompt. nanocode reports it on stderr. The runner counts
+  its cost, and the session limits apply to it.
+- Not available with `--rc2`.
 
 ### Known limits of the archive, merge legs and verifier
 

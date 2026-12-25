@@ -361,3 +361,42 @@ The middle 50% uses the inclusive quartiles in the Python statistics library.
 
 The offline verification script in the separate replication dataset checks the published tables.
 It also makes the plots without model calls. The client logs, account snapshots and programs stay local.
+
+## Four arms: is it the fork, the flush, or both?
+
+[arms.fourway.toml](arms.fourway.toml) follows the ablation of the Fork-and-Flush paper
+(arXiv 2610.07447) on the guarded VLIW task. One build runs all arms with different flags.
+No live run has been made yet.
+
+| Arm | Sessions | Chat | Branches |
+| --- | --- | --- | --- |
+| `single` | 1 of 18 units | kept | no |
+| `flush` | 3 of 6 units | cleared before each session | no |
+| `fork` | 3 rounds of 4 branches (1 unit) and a solo session (2 units) | winner's chat continues | yes |
+| `both` | as `fork` | cleared before each session | yes |
+
+One unit is 8 evaluations or 2 minutes, whichever comes first. Every arm has a limit of 144
+evaluations and 36 minutes. An arm sets its own session count with `legs`, which overrides the tier.
+
+```sh
+cfg=experiments/arms.fourway.toml
+python3 -B experiments/prepare_guarded.py
+python3 -B experiments/run_arms.py build "$cfg"
+python3 -B experiments/run_arms.py check "$cfg"
+python3 -B experiments/run_arms.py plan "$cfg"
+python3 -B experiments/run_arms.py run "$cfg" --dry-run
+```
+
+Read this before a live run.
+
+- **The arms have equal work limits, not equal cost.** A long conversation costs more per call.
+  Dollars cannot be the unit here, because the runner starts no session with less than $0.25 left
+  and a unit costs about a cent. Report `spent_usd` next to the score.
+- **A session can end early.** A resumed turn without any tool call ends it. This hurts `single` most,
+  because it has no second session. Compare `evals_used`, `elapsed_seconds` and `stop_reason`.
+- **`both` clears the chat before the solo session too.** The paper does not say whether its leader
+  keeps the winner's chat.
+- **The schedule differs from the paper.** Its branches get about 72% of the budget. Here they get
+  12 of 18 units, or 67%.
+- **Ten runs per arm detect only large effects.** With the spread of the earlier trials, a 20% gain
+  would be found about one time in three. Forty runs per arm would find it about four times in five.
