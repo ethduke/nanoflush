@@ -20,6 +20,7 @@ fork flag set, behaviour is upstream's.
 | Rules command before promotion | `--rules-cmd CMD` | `eval.rs` `check_rules_clean`; `runner.rs` `run_rules_check`, both promotion sites |
 | One switch per method | `--method fork-and-flush`, `--method swarm-evolve` | `settings.rs` `ForkSettings::expand_presets`; `cli.rs` `fork_settings_from_flags` |
 | Synchronized fork rounds | `--fork K` | `runner.rs` `run_fork_rounds`, `execute_branch`; `cli.rs` `check_fork_mode` |
+| Solo phase between fork rounds | `--fork-solo N` | `runner.rs` `run_solo_phase` |
 | Rules recorded and kept across resumes | `--change-rules` | `settings.rs`; `cli.rs` `resolve_fork_settings`; `runner.rs` `RunState::fork_settings` |
 | Evaluator noise measured, not guessed | `--noise-reads N` | `runner.rs` `calibrate_noise`, `NoiseEstimate` |
 | Something noisy to test against | — | `examples/toy-schedule-noisy` |
@@ -59,9 +60,17 @@ stays the single screen read. What is left:
 
 ### Known limits of the fork rounds
 
-- **Every round forks.** The Fork-and-Flush paper (arXiv 2610.07447) forks at 0%, 33% and 66% of
-  the budget, and one leader works alone between forks. There is no leader phase here, so results
-  from `--fork` are not a replication of the paper.
+- **The schedule approximates the paper.** The Fork-and-Flush paper (arXiv 2610.07447) forks at 0%,
+  33% and 66% of the budget, and one leader works alone between forks. `--fork-solo N` adds that
+  phase, but the length of a cycle comes from the session limits, not from a share of the budget.
+  For three cycles with `--fork 4`, use `--legs 15` (four branches and one solo session each).
+- **The leader starts with a clean context.** It gets the winning file, not the winning branch's
+  conversation. The paper does not settle this point in the parts we read.
+- **`--fork-solo` needs a session budget.** Without `--evals-per-leg` or `--leg-minutes`, the solo
+  session can end at the worker's first wrap-up. With one, the worker is resumed, but a resumed
+  turn without any tool call still ends the session early. Check `worker_evals` in `state.json`.
+- **A solo session counts as one leg.** It can use `N` times the evaluations and dollars of a branch,
+  so compare arms by `--eval-budget` or `--budget-usd`, not by `--legs`.
 - **No preset enables it.** `--method fork-and-flush` keeps its meaning, so recorded runs and
   published arms stay comparable. Pass `--fork K` as well.
 - **Branches are ranked by one verified read.** With `--paired-reads` the best one is then read
@@ -69,6 +78,7 @@ stays the single screen read. What is left:
   still decide the order.
 - **A round can be short.** It starts with the branches that the leg, dollar and evaluation budgets
   can pay for. Under `--budget-usd` each branch gets at most an equal share of what is left.
+  The coming solo session counts as `N` shares.
 - **Evaluations are not shared out.** Under `--eval-budget` alone an early branch can use reads that
   a later one needed. Set `--evals-per-leg` as well.
 - **A killed round is lost.** Nothing is settled until all branches finish, so a resumed run repeats
