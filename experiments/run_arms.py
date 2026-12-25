@@ -51,6 +51,7 @@ class Arm:
     commit: str
     flags: tuple[str, ...]
     patch: Path | None = None
+    legs: int | None = None
 
     def patch_id(self):
         return hashlib.sha256(self.patch.read_bytes()).hexdigest() if self.patch else None
@@ -102,12 +103,15 @@ def load_config(path: Path) -> Config:
             commit=arm["commit"],
             flags=tuple(arm.get("flags", [])),
             patch=(base / arm["patch"]).resolve() if "patch" in arm else None,
+            legs=arm.get("legs"),
         )
         for arm in raw["arm"]
     )
     for arm in arms:
         if any("{kit}" in flag for flag in arm.flags) and not kit:
             fail(f'arm "{arm.name}" uses {{kit}} but task.kit is not set')
+        if arm.legs is not None and (type(arm.legs) is not int or arm.legs < 1):
+            fail(f"invalid legs for {arm.name}")
     names = [arm.name for arm in arms]
     if len(set(names)) != len(names):
         fail("arm names must be unique")
@@ -227,6 +231,11 @@ class Run:
     tier: Tier
     rep: int
 
+    @property
+    def legs(self) -> int | None:
+        """Session limit: the arm's own, if arms split the same work into sessions differently."""
+        return self.arm.legs if self.arm.legs is not None else self.tier.legs
+
     def directory(self, cfg: Config) -> Path:
         return cfg.out / "runs" / self.arm.name / self.tier.name / f"{self.rep:02d}"
 
@@ -250,8 +259,8 @@ def run_command(cfg: Config, run: Run, binary: Path, workspace: Path) -> list[st
         command += ["--keep", keep]
     command += ["--eval", cfg.eval_cmd, f"--{cfg.direction}", "--unit", cfg.unit]
     command += ["--budget-usd", f"{run.tier.budget_usd:g}", "--workers", str(run.tier.workers)]
-    if run.tier.legs is not None:
-        command += ["--legs", str(run.tier.legs)]
+    if run.legs is not None:
+        command += ["--legs", str(run.legs)]
     command += ["--yes", *cfg.extra]
     command += [flag.replace("{kit}", cfg.kit or "") for flag in run.arm.flags]
     command.append(cfg.goal)
@@ -271,8 +280,8 @@ def saved_result(cfg: Config, run: Run) -> dict | None:
         "model": cfg.model, "extra_flags": list(cfg.extra), "flags": list(run.arm.flags),
         "workers": run.tier.workers, "budget_usd": run.tier.budget_usd,
     }
-    if run.tier.legs is not None:
-        expected["leg_limit"] = run.tier.legs
+    if run.legs is not None:
+        expected["leg_limit"] = run.legs
     for key, value in expected.items():
         if row.get(key) != value:
             fail(f"{run.tag()}: saved {key} differs or is missing; use a separate output folder")
@@ -376,7 +385,7 @@ def write_result(cfg: Config, run: Run, binary: Path, exit_code: int, elapsed: f
         "exit_code": exit_code,
         "spent_usd": float(status["total_spent_usd"]),
         "legs": len(status["completed_legs"]),
-        "leg_limit": run.tier.legs,
+        "leg_limit": run.legs,
         "evals_used": status.get("evals_used"),
         "baseline_score": status.get("baseline_score"),
         "recorded_score": status["incumbent_score"],

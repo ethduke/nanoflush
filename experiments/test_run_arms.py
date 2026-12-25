@@ -50,6 +50,45 @@ class PilotTests(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "stale"):
                 runner.arm_binary(self.cfg, arm)
 
+    def test_four_arms_split_the_same_work(self):
+        cfg = runner.load_config(Path(__file__).with_name("arms.fourway.toml"))
+        self.assertEqual([a.name for a in cfg.arms], ["single", "flush", "fork", "both"])
+        self.assertEqual(len({a.commit for a in cfg.arms}), 1)
+        tier, = cfg.tiers
+        self.assertEqual(tier.workers, 1)
+        for arm in cfg.arms:
+            cmd = runner.run_command(cfg, runner.Run(arm, tier, 1), Path("runner"), Path("ws"))
+            value = lambda flag: int(cmd[cmd.index(flag) + 1]) if flag in cmd else 0
+            self.assertEqual(cmd.count("--legs"), 1)
+            self.assertNotIn("{kit}", " ".join(cmd))
+            units = value("--legs")
+            if value("--fork"):
+                cycle = value("--fork") + 1
+                self.assertEqual(units % cycle, 0)
+                units = units // cycle * (value("--fork") + value("--fork-solo"))
+            self.assertEqual(units * value("--evals-per-leg"), 144, arm.name)
+            self.assertEqual(units * value("--leg-minutes"), 36, arm.name)
+        fork, both = cfg.arms[2:]
+        self.assertEqual([f for f in fork.flags if f != "--fork-keep-context"], list(both.flags))
+        self.assertIn("--fork-keep-context", fork.flags)
+
+    def test_arm_session_count_overrides_the_tier(self):
+        run = self.runs[0]
+        self.assertEqual(run.legs, run.tier.legs)
+        own = replace(run, arm=replace(run.arm, legs=7))
+        cmd = runner.run_command(self.cfg, own, Path("runner"), Path("ws"))
+        self.assertEqual(cmd[cmd.index("--legs") + 1], "7")
+        own.directory(self.cfg).mkdir(parents=True)
+        row = {"exit_code": 0, "legs": 7, "spent_usd": 1, "patch_sha256": None, "commit": "abc",
+               "model": self.cfg.model, "extra_flags": list(self.cfg.extra),
+               "flags": list(own.arm.flags), "workers": 1, "budget_usd": own.tier.budget_usd,
+               "leg_limit": 7}
+        (own.directory(self.cfg) / "result.json").write_text(json.dumps(row))
+        with patch.object(runner, "git", return_value="abc"):
+            self.assertEqual(runner.saved_result(self.cfg, own), row)
+            with self.assertRaisesRegex(SystemExit, "leg_limit"):
+                runner.saved_result(self.cfg, run)
+
     def test_refuse_insufficient_and_nonfinite_budget_before_launch(self):
         for limit in (None, 0, 35, float("nan"), float("inf")):
             args = argparse.Namespace(dry_run=False, max_spend=limit, parallel=1)

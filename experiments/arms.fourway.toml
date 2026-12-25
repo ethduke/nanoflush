@@ -1,0 +1,66 @@
+# One long session, flush only, fork only, and fork-and-flush, on the guarded VLIW task.
+# See "Four arms" in README.md. A live run uses model quota. The dollar amounts are
+# model-equivalent ceilings, not charges.
+#
+# The unit of work is one branch session: 8 evaluations or 2 minutes, whichever comes first.
+# Every arm gets 18 units (144 evaluations or 36 minutes) and splits them differently:
+#
+#   arm        chat cleared   branches   sessions x units
+#   single     no             no         1 x 18
+#   flush      yes            no         3 x 6
+#   fork       no             yes        3 rounds of (4 x 1 + 1 x 2)
+#   both       yes            yes        3 rounds of (4 x 1 + 1 x 2)
+out = "out/vliw-fourway"
+
+[task]
+workspace = "out/vliw-guarded-task"
+keep = ["perf_takehome.py"]
+eval = "python3 -B eval_vliw.py"
+direction = "min"
+unit = "cycles"
+goal = "Minimize VLIW SIMD clock cycles in perf_takehome.py. Work locally only, without network, external services or installations. Leave all tests, evaluator and simulator unchanged. Preserve the original imports and everything from BASELINE through the end of perf_takehome.py verbatim. Optimize KernelBuilder. Verify a first improvement early with nanoclimb-eval."
+kit = "kits/vliw"
+
+[agent]
+nc = "./subscription_nanocode.py"
+model = "gpt-6-luna"
+# The same rules for every arm: no target score, no critic, no archive, no repeated reads.
+extra_flags = ["--thinking", "medium", "--leg-usd", "2", "--code-mode", "--nc-arg", "--no-tempo-tools", "--no-hint"]
+
+[score]
+final_reads = 1    # each read checks eight fresh inputs
+
+# One worker: the branches of a round run one after another in both fork arms.
+[[tier]]
+name = "units-18"
+workers = 1
+budget_usd = 2
+runs = 10
+
+[[arm]]
+name = "single"
+label = "One long session"
+commit = "de7da39"
+legs = 1
+flags = ["--kit", "{kit}", "--evals-per-leg", "144", "--leg-minutes", "36"]
+
+[[arm]]
+name = "flush"
+label = "Flush only"
+commit = "de7da39"
+legs = 3
+flags = ["--kit", "{kit}", "--evals-per-leg", "48", "--leg-minutes", "12"]
+
+[[arm]]
+name = "fork"
+label = "Fork only"
+commit = "de7da39"
+legs = 15
+flags = ["--kit", "{kit}", "--evals-per-leg", "8", "--leg-minutes", "2", "--fork", "4", "--fork-solo", "2", "--fork-keep-context"]
+
+[[arm]]
+name = "both"
+label = "Fork and flush"
+commit = "de7da39"
+legs = 15
+flags = ["--kit", "{kit}", "--evals-per-leg", "8", "--leg-minutes", "2", "--fork", "4", "--fork-solo", "2"]
