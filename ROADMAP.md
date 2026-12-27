@@ -22,7 +22,7 @@ fork flag set, behaviour is upstream's.
 | Synchronized fork rounds | `--fork K` | `runner.rs` `run_fork_rounds`, `execute_branch`; `cli.rs` `check_fork_mode` |
 | Solo phase between fork rounds | `--fork-solo N` | `runner.rs` `run_solo_phase` |
 | Forks that keep the conversation | `--fork-keep-context` | `lineage.rs`; `runner.rs` `stage_clean_leg`; `agent.rs` `AgentLine::InterruptedTurn` |
-| Fork branches kept across a kill | — (always on) | `runner/round.rs`; `runner.rs` `RunState::open_round` |
+| Finished legs kept across a kill | — (always on) | `runner/round.rs`; `runner.rs` `RunState::open_round` |
 | Best files and `state.json` change in one step | — (always on) | `promotion.rs`; `runner.rs` `finish_interrupted_writes` |
 | Rules recorded and kept across resumes | `--change-rules` | `settings.rs`; `cli.rs` `resolve_fork_settings`; `runner.rs` `RunState::fork_settings` |
 | Evaluator noise measured, not guessed | `--noise-reads N` | `runner.rs` `calibrate_noise`, `NoiseEstimate` |
@@ -96,6 +96,8 @@ stays the single screen read. What is left:
   files stay in `scratch/`. A kill during the verification repeats only that read. A
   resumed run starts only the unfinished branches again, from the same seed and with the same leg
   numbers. Promotion still waits for the whole round. A solo phase is saved the same way.
+- **Plain sessions.** With one worker and no `--fork`, every session is saved like a round of one leg,
+  so a kill leaves no gap in the leg numbers.
 - **Promotions.** The new files are written to `best.next/`, then `state.json` records their
   fingerprint (`incumbent_files`), then they are copied to `best/` and the workspace. The next run
   finishes or drops an interrupted copy. `nanoflush eval --best` reads the right files either way.
@@ -111,9 +113,10 @@ Known limits:
   `--budget-usd` that is already spent.
 - **A round closes with the branches it has** if the best file or the rules changed since the kill, or
   if a budget cannot pay for the others.
-- **Only fork legs are saved.** A plain session or swarm leg is lost if the kill comes before it is
-  settled, also while its finished candidate is verified. The best file stays as it was, the next
-  session starts from it, and the leg number is skipped in the ledger.
+- **Swarm legs are not saved.** With `--workers 2` or more and no `--fork`, or with
+  `--swarm-mode isolated`, a leg is lost if the kill comes before it is settled, also while its
+  finished candidate is verified. The best file stays as it was, and the leg number is skipped in
+  the ledger.
 - **The worker can outlive the runner** and keep spending until it stops by itself. A leg that runs
   again gets a new folder, so the old worker cannot submit to it. With `--fork-keep-context` the
   folder is always the same: stop the old worker before you resume.

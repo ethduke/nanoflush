@@ -7,6 +7,8 @@
 //!
 //! A run that finds an open round keeps the finished branches, starts the others again from the
 //! same seed under the same leg numbers, and closes the round.
+//!
+//! The sessions of an ordinary run with one worker are saved the same way, as rounds of one leg.
 
 use std::{
     collections::VecDeque,
@@ -28,7 +30,7 @@ use crate::{
     cost::NanoUsd,
     error::Result,
     lineage,
-    plan::{Direction, Plan, format_score},
+    plan::{Direction, Plan, SwarmMode, format_score},
     settings::ForkSettings,
     workspace::{hash_keep_files, remove_tree_force, write_json_atomic},
 };
@@ -39,7 +41,9 @@ type FinishedBranch = (LegAssignment, Result<ExecutedLeg>);
 /// `state.json`: the round that has started and is not closed.
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct OpenRound {
-    round: u32,
+    /// Absent for a session of a run without `--fork`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    round: Option<u32>,
     /// The solo phase after the round rather than the round itself.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     solo: bool,
@@ -128,6 +132,12 @@ fn lock(pool: &Pool) -> MutexGuard<'_, SharedPool> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// Whether the legs outside fork rounds are saved too. With several workers they are not: those
+/// legs start from different seeds, and other slots promote from them while they run.
+pub(super) fn saves_plain_legs(opts: &RunOptions<'_>) -> bool {
+    opts.fork_parallel.is_none() && opts.workers == 1 && opts.swarm_mode == SwarmMode::Greedy
+}
+
 /// Records a new round and runs it to its end.
 pub(super) fn run(
     opts: &RunOptions<'_>,
@@ -137,26 +147,7 @@ pub(super) fn run(
     log_lock: &Arc<Mutex<()>>,
     branches: VecDeque<LegAssignment>,
 ) -> Result<()> {
-    let Some(first) = branches.front() else {
-        return Ok(());
-    };
-    {
-        let mut guard = lock(pool);
-        guard.state.open_round = Some(OpenRound {
-            round: first.fork_round.unwrap_or(0),
-            solo: first.fork_solo,
-            seed: format_hash(guard.global_best_hash),
-            rules: guard.state.fork_settings.clone(),
-            branches: branches
-                .iter()
-                .map(|leg| Branch {
-                    leg: leg.clone(),
-                    progress: Progress::Unfinished,
-                })
-                .collect(),
-        });
-        write_json_atomic(&opts.state_dir.join("state.json"), &guard.state)?;
-    }
+    open(opts, pool, branches.iter())?;
     finish(
         opts,
         plan,
@@ -166,6 +157,37 @@ pub(super) fn run(
         branches,
         Vec::new(),
     )
+}
+
+/// Records a round before its legs start.
+pub(super) fn open<'a>(
+    opts: &RunOptions<'_>,
+    pool: &Pool,
+    legs: impl Iterator<Item = &'a LegAssignment>,
+) -> Result<()> {
+    let branches: Vec<Branch> = legs
+        .map(|leg| Branch {
+            leg: leg.clone(),
+            progress: Progress::Unfinished,
+        })
+        .collect();
+    let mut guard = lock(pool);
+    guard.state.open_round = branches.first().map(|first| OpenRound {
+        round: first.leg.fork_round,
+        solo: first.leg.fork_solo,
+        seed: format_hash(guard.global_best_hash),
+        rules: guard.state.fork_settings.clone(),
+        branches: branches.clone(),
+    });
+    write_json_atomic(&opts.state_dir.join("state.json"), &guard.state)
+}
+
+/// Forgets the open round, once everything it holds is settled. Returns the best score.
+pub(super) fn close(opts: &RunOptions<'_>, pool: &Pool) -> Result<f64> {
+    let mut guard = lock(pool);
+    guard.state.open_round = None;
+    write_json_atomic(&opts.state_dir.join("state.json"), &guard.state)?;
+    Ok(guard.state.incumbent_score)
 }
 
 /// Closes the round that a killed run left open, if there is one.
@@ -189,7 +211,12 @@ pub(super) fn resume(
         let Some(mut open) = guard.state.open_round.take() else {
             return Ok(());
         };
-        let same_start = opts.fork_parallel.is_some()
+        let same_mode = if open.round.is_some() {
+            opts.fork_parallel.is_some()
+        } else {
+            saves_plain_legs(opts)
+        };
+        let same_start = same_mode
             && open.started_under(guard.state.fork_settings.as_ref())
             && open.seed == format_hash(guard.global_best_hash);
 
@@ -253,11 +280,11 @@ pub(super) fn resume(
     log_line(
         log_lock,
         &format!(
-            "resuming {} {round} · kept leg(s): {} · running again: {} · dropped: {}",
-            if solo {
-                "the solo phase after round"
-            } else {
-                "fork round"
+            "resuming {} · kept leg(s): {} · running again: {} · dropped: {}",
+            match round {
+                Some(round) if solo => format!("the solo phase after round {round}"),
+                Some(round) => format!("fork round {round}"),
+                None => "the last session".to_owned(),
             },
             list(&kept),
             list(&rerun),
@@ -274,7 +301,7 @@ pub(super) fn resume(
             seed_hash,
             &leg,
         );
-        save_progress(opts, pool, &leg, &done, Progress::Finished, log_lock);
+        save_finished(opts, pool, &leg, &done, log_lock);
         drop(remove_tree_force(&leg_scratch_dir(opts, &leg)));
         finished.push((leg, Ok(done)));
     }
@@ -385,9 +412,6 @@ fn finish(
         for _ in 0..parallel {
             scope.spawn(|| {
                 while let Some(branch) = next_branch() {
-                    let save = |done: &ExecutedLeg, progress: fn(Box<ExecutedLeg>) -> Progress| {
-                        save_progress(opts, pool, &branch, done, progress, log_lock);
-                    };
                     let result = execute_branch(
                         &session_opts,
                         plan,
@@ -395,11 +419,11 @@ fn finish(
                         live_budget,
                         log_lock,
                         &|done| {
-                            save(done, Progress::Unverified);
+                            save_unverified(opts, pool, &branch, done, log_lock);
                         },
                     );
                     if let Ok(done) = &result {
-                        save(done, Progress::Finished);
+                        save_finished(opts, pool, &branch, done, log_lock);
                     }
                     drop(remove_tree_force(&leg_scratch_dir(opts, &branch)));
                     results
@@ -448,20 +472,13 @@ fn finish(
             .iter()
             .rev()
             .find(|leg| {
-                leg.fork_round == Some(round)
-                    && leg.fork_solo == solo
-                    && (solo || leg.improved_incumbent)
+                leg.fork_round == round && leg.fork_solo == solo && (solo || leg.improved_incumbent)
             })
             .map(|leg| leg.leg);
         lineage::settle(opts.state_dir, &legs, winner)?;
     }
-    let best = {
-        let mut guard = lock(pool);
-        guard.state.open_round = None;
-        write_json_atomic(&opts.state_dir.join("state.json"), &guard.state)?;
-        guard.state.incumbent_score
-    };
-    if !solo {
+    let best = close(opts, pool)?;
+    if let (Some(round), false) = (round, solo) {
         log_line(
             log_lock,
             &format!(
@@ -472,6 +489,28 @@ fn finish(
         );
     }
     first_error.map_or(Ok(()), Err)
+}
+
+/// The leg's worker is done; its candidate still has to be verified.
+pub(super) fn save_unverified(
+    opts: &RunOptions<'_>,
+    pool: &Pool,
+    leg: &LegAssignment,
+    done: &ExecutedLeg,
+    log_lock: &Arc<Mutex<()>>,
+) {
+    save_progress(opts, pool, leg, done, Progress::Unverified, log_lock);
+}
+
+/// The leg's candidate is verified, or it has none.
+pub(super) fn save_finished(
+    opts: &RunOptions<'_>,
+    pool: &Pool,
+    leg: &LegAssignment,
+    done: &ExecutedLeg,
+    log_lock: &Arc<Mutex<()>>,
+) {
+    save_progress(opts, pool, leg, done, Progress::Finished, log_lock);
 }
 
 /// Writes how far a branch got to `state.json`. Evaluations that running siblings have made so far

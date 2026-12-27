@@ -215,7 +215,8 @@ pub struct RunState {
     /// refused against an incumbent is not read against that same incumbent again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refused_pairs: Vec<[String; 2]>,
-    /// `--fork`: the round that has started and is not closed, with the branches that finished.
+    /// The fork round, or the single session, that has started and is not closed, with the legs
+    /// that finished.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_round: Option<OpenRound>,
 }
@@ -1080,9 +1081,22 @@ fn run_worker_slot(
         else {
             return Ok(());
         };
-        let leg_res = execute_assigned_leg(opts, plan, &assignment, live_budget, log_lock, &|_| {});
+        let saved = round::saves_plain_legs(opts);
+        if saved {
+            round::open(opts, pool, std::iter::once(&assignment))?;
+        }
+        let leg_res =
+            execute_assigned_leg(opts, plan, &assignment, live_budget, log_lock, &|done| {
+                if saved {
+                    round::save_unverified(opts, pool, &assignment, done, log_lock);
+                }
+            });
+        if saved && let Ok(done) = &leg_res {
+            round::save_finished(opts, pool, &assignment, done, log_lock);
+        }
         drop(remove_tree_force(&leg_scratch_dir(opts, &assignment)));
-        match complete_assigned_leg(
+        let failed = leg_res.is_err();
+        let settled = complete_assigned_leg(
             opts,
             plan,
             pool,
@@ -1090,7 +1104,12 @@ fn run_worker_slot(
             log_lock,
             &assignment,
             leg_res,
-        ) {
+        );
+        // A finished leg that could not be written down stays open for the next start.
+        if saved && (failed || settled.is_ok()) {
+            round::close(opts, pool)?;
+        }
+        match settled {
             Ok(()) => {
                 consecutive_failures = 0;
             }

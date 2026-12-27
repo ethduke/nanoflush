@@ -392,7 +392,12 @@ fn forks_that_keep_their_conversation_end_like_their_twin() {
     );
 }
 
-/// Outside fork rounds a killed leg is lost and its successor has another number, so there is no
+#[test]
+fn plain_sessions_killed_at_random_end_like_their_twin() {
+    killed_runs_match_their_twin("plain", &["--rc2", "--paired-reads", "1"], 5);
+}
+
+/// In a swarm a killed leg is lost and its successor has another number, so there is no
 /// twin to compare with. The best files must still match their score at every moment.
 #[test]
 fn best_files_match_their_score_after_a_kill_in_every_swarm_mode() {
@@ -454,11 +459,15 @@ fn only_the_unfinished_branch_runs_again() {
 
 #[test]
 fn a_kill_while_a_finished_candidate_is_verified_does_not_cost_the_session() {
-    let fork = ["--fork", "2", "--workers", "1", "--paired-reads", "1"];
-    let twin = Arm::new("verify-twin", &fork, 2);
+    killed_during_verification("fork", &["--fork", "2", "--workers", "1"]);
+    killed_during_verification("plain", &["--rc2"]);
+}
+
+fn killed_during_verification(label: &str, rules: &[&'static str]) {
+    let twin = Arm::new(&format!("verify-{label}-twin"), rules, 2);
     twin.finish();
 
-    let mut arm = Arm::new("verify", &fork, 2);
+    let mut arm = Arm::new(&format!("verify-{label}"), rules, 2);
     arm.slow_verify = true;
     let runner = arm.start();
     wait_until("the runner verifies a candidate", || {
@@ -473,10 +482,10 @@ fn a_kill_while_a_finished_candidate_is_verified_does_not_cost_the_session() {
     assert_eq!(arm.result(), twin.result());
 }
 
-/// The limit of the above: a session outside a fork round is not saved before it is settled.
+/// The limit of the above: the legs of a swarm are not saved before they are settled.
 #[test]
-fn a_plain_session_killed_during_verification_is_lost_and_leaves_the_old_best() {
-    let mut arm = Arm::new("plain-verify", &[], 1);
+fn a_swarm_leg_killed_during_verification_is_lost_and_leaves_the_old_best() {
+    let mut arm = Arm::new("swarm-verify", &["--workers", "2"], 1);
     arm.slow_verify = true;
     let runner = arm.start();
     wait_until("the runner verifies a candidate", || {
