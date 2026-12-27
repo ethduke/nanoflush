@@ -22,6 +22,8 @@ fork flag set, behaviour is upstream's.
 | Synchronized fork rounds | `--fork K` | `runner.rs` `run_fork_rounds`, `execute_branch`; `cli.rs` `check_fork_mode` |
 | Solo phase between fork rounds | `--fork-solo N` | `runner.rs` `run_solo_phase` |
 | Forks that keep the conversation | `--fork-keep-context` | `lineage.rs`; `runner.rs` `stage_clean_leg`; `agent.rs` `AgentLine::InterruptedTurn` |
+| Fork branches kept across a kill | — (always on) | `runner/round.rs`; `runner.rs` `RunState::open_round` |
+| Best files and `state.json` change in one step | — (always on) | `promotion.rs`; `runner.rs` `finish_interrupted_writes` |
 | Rules recorded and kept across resumes | `--change-rules` | `settings.rs`; `cli.rs` `resolve_fork_settings`; `runner.rs` `RunState::fork_settings` |
 | Evaluator noise measured, not guessed | `--noise-reads N` | `runner.rs` `calibrate_noise`, `NoiseEstimate` |
 | Something noisy to test against | — | `examples/toy-schedule-noisy` |
@@ -82,10 +84,42 @@ stays the single screen read. What is left:
   The coming solo session counts as `N` shares.
 - **Evaluations are not shared out.** Under `--eval-budget` alone an early branch can use reads that
   a later one needed. Set `--evals-per-leg` as well.
-- **A killed round is lost.** Nothing is settled until all branches finish, so a resumed run repeats
-  the round.
 - Greedy mode only. `fork_round` in `state.json` and `history.jsonl` groups the legs of a round,
   listed from the best verified score down.
+
+### What survives a kill
+
+`state.json` is replaced by one rename, and that rename decides everything else.
+
+- **Finished branches.** `open_round` in `state.json` holds a round from its first branch until it
+  closes. A branch is saved when its worker is done, and again when its best candidate is verified; the
+  files stay in `scratch/`. A kill during the verification repeats only that read. A
+  resumed run starts only the unfinished branches again, from the same seed and with the same leg
+  numbers. Promotion still waits for the whole round. A solo phase is saved the same way.
+- **Promotions.** The new files are written to `best.next/`, then `state.json` records their
+  fingerprint (`incumbent_files`), then they are copied to `best/` and the workspace. The next run
+  finishes or drops an interrupted copy. `nanoflush eval --best` reads the right files either way.
+- `nanoflush status` lists the finished and unfinished legs of an open round.
+
+Known limits:
+
+- **What a killed branch used is not counted.** Its dollars are missing from `total_spent_usd`, and
+  its evaluations since the last save are missing from `evals_used`. A resumed run can exceed
+  `--budget-usd` and `--eval-budget` by that much.
+- **`--legs` counts launches of one invocation.** Branches that run again count, kept ones do not.
+  To repeat an exact total, pass what is left. If only the closing of a round is left, add a
+  `--budget-usd` that is already spent.
+- **A round closes with the branches it has** if the best file or the rules changed since the kill, or
+  if a budget cannot pay for the others.
+- **Only fork legs are saved.** A plain session or swarm leg is lost if the kill comes before it is
+  settled, also while its finished candidate is verified. The best file stays as it was, the next
+  session starts from it, and the leg number is skipped in the ledger.
+- **The worker can outlive the runner** and keep spending until it stops by itself. A leg that runs
+  again gets a new folder, so the old worker cannot submit to it. With `--fork-keep-context` the
+  folder is always the same: stop the old worker before you resume.
+- **An archive verdict can be missing** if the kill comes between `state.json` and `archive.jsonl`.
+  With `--archive`, a branch that runs again also sees what its siblings have tried.
+- **A process kill, not a power cut.** Nothing is flushed to disk with `fsync`.
 
 ### Known limits of `--fork-keep-context`
 
