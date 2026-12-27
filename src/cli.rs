@@ -17,7 +17,7 @@ use crate::{
     promotion,
     referee::{DEFAULT_REFEREE_THINKING, DEFAULT_REFEREE_WALL_INTERVAL_SECS},
     runner::{
-        LegBudget, PairedGate, RunOptions, RunState, SwarmRules, append_history_line,
+        LegBudget, OpenRound, PairedGate, RunOptions, RunState, SwarmRules, append_history_line,
         default_base_threshold, load_or_init_state, run_research_loop, unit_pad,
     },
     settings::ForkSettings,
@@ -1089,6 +1089,7 @@ fn cmd_status(parsed: &ParsedArgs, out: &mut dyn Write) -> Result<()> {
         "fork_settings": state.fork_settings,
         "noise": state.noise,
         "islands": state.islands,
+        "open_round": state.open_round.as_ref().map(OpenRound::summary),
         "completed_legs": state.completed_legs,
     });
     let text =

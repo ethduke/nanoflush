@@ -228,13 +228,15 @@ pub(crate) fn mechanism_of(records: &[ArchiveRecord], hash: &str) -> String {
 pub(crate) const MERGE_PARENT_DIR_NAME: &str = "merge_parent";
 
 /// A second parent for a merge leg.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub(crate) struct MergeParent {
     pub(crate) hash: String,
     pub(crate) mechanism: String,
     /// Mechanism of the leg's own seed, which the second parent must differ from.
     pub(crate) seed_mechanism: String,
     pub(crate) score: f64,
+    /// Only needed while the leg is staged.
+    #[serde(skip)]
     pub(crate) dir: PathBuf,
 }
 

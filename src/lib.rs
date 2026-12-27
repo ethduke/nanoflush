@@ -44,6 +44,6 @@ pub use error::{Error, Result};
 pub use eval::PairedRead;
 pub use plan::{Direction, HintTier, Plan, SwarmMode, select_hint_tier};
 pub use referee::{RefereeCheckRecord, min_context_tokens_before_referee};
-pub use runner::{IslandState, LegRecord, PairedGateEvent, RulesCheckEvent, RunState};
+pub use runner::{IslandState, LegRecord, OpenRound, PairedGateEvent, RulesCheckEvent, RunState};
 pub use settings::ForkSettings;
 pub use verifier::VerifierOutcome;

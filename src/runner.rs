@@ -25,7 +25,7 @@ use crate::{
         check_rules_clean, current_unix_ms, evaluate_clean, evaluate_paired, tail_chars,
     },
     lineage,
-    plan::{Direction, HintTier, Plan, SwarmMode, TargetChoice, format_score, select_hint_tier},
+    plan::{HintTier, Plan, SwarmMode, TargetChoice, format_score, select_hint_tier},
     promotion,
     referee::{
         DEFAULT_BASE_PLATEAU_THRESHOLD, RefereeCheckRecord, StretchHintRequest,
@@ -40,6 +40,9 @@ use crate::{
         validate_keep_path, write_json_atomic,
     },
 };
+
+mod round;
+pub use round::OpenRound;
 
 const MIN_NEW_LEG_NANO: u64 = 3_500_000_000; // $3.50 cap on minimum remaining budget to spawn a new leg
 const ABS_MIN_NEW_LEG_NANO: u64 = 250_000_000; // $0.25 floor for low-cost models (e.g. gpt-6-sol / luna)
@@ -212,6 +215,9 @@ pub struct RunState {
     /// refused against an incumbent is not read against that same incumbent again.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refused_pairs: Vec<[String; 2]>,
+    /// `--fork`: the round that has started and is not closed, with the branches that finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_round: Option<OpenRound>,
 }
 
 impl RunState {
@@ -228,6 +234,7 @@ impl RunState {
             fork_settings: None,
             noise: None,
             refused_pairs: Vec::new(),
+            open_round: None,
         }
     }
 
@@ -337,12 +344,15 @@ struct SharedPool {
     verifying_inflight: u32,
 }
 
+/// Stored in `state.json` while a fork round is open, so a killed branch can start again as it was.
+#[derive(Clone, Debug, Deserialize, Serialize)]
 struct LegAssignment {
     leg_number: u32,
     island_idx: usize,
     target_leg_index: u32,
     slot_wave_1based: u32,
     starting_score: f64,
+    #[serde(skip)]
     seed_dir: PathBuf,
     score_history_for_hint: Vec<f64>,
     consecutive_stalls: u32,
@@ -350,8 +360,12 @@ struct LegAssignment {
     reserved_cap: NanoUsd,
     fork_round: Option<u32>,
     fork_solo: bool,
+    /// How many earlier starts of this leg were killed.
+    #[serde(default)]
+    attempt: u32,
     /// Evaluations still set aside for this leg's host-side reads (harvest verification and the
     /// paired gate); whatever is left is released when the leg completes.
+    #[serde(skip)]
     eval_reserve: Cell<u64>,
 }
 
@@ -424,6 +438,7 @@ pub(crate) fn run_research_loop(
         .max(max_recorded)
         .max(max_logged)
         .max(max_scratch)
+        .max(state.open_round.as_ref().map_or(0, OpenRound::max_leg))
         .saturating_add(1);
     let pool = Arc::new((
         Mutex::new(SharedPool {
@@ -449,15 +464,11 @@ pub(crate) fn run_research_loop(
     let log_lock = Arc::new(Mutex::new(()));
 
     let mut worker_errors: Vec<Error> = Vec::new();
-    if let Some(parallel) = opts.fork_parallel {
-        let result = run_fork_rounds(
-            opts,
-            plan,
-            &pool,
-            live_budget.as_ref(),
-            &log_lock,
-            usize::try_from(parallel).unwrap_or(1),
-        );
+    let resumed = round::resume(opts, plan, &pool, live_budget.as_ref(), &log_lock);
+    if let Err(err) = resumed {
+        worker_errors.push(err);
+    } else if opts.fork_parallel.is_some() {
+        let result = run_fork_rounds(opts, plan, &pool, live_budget.as_ref(), &log_lock);
         worker_errors.extend(result.err());
     } else {
         thread::scope(|scope| {
@@ -865,7 +876,6 @@ fn run_fork_rounds(
     pool: &Arc<(Mutex<SharedPool>, Condvar)>,
     live_budget: Option<&Arc<LivePoolBudget>>,
     log_lock: &Arc<Mutex<()>>,
-    parallel: usize,
 ) -> Result<()> {
     let snapshot = || {
         let guard = pool
@@ -938,85 +948,7 @@ fn run_fork_rounds(
             ),
         );
 
-        let queue = Mutex::new(branches);
-        let finished = Mutex::new(Vec::with_capacity(count));
-        let next_branch = || {
-            queue
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .pop_front()
-        };
-        thread::scope(|scope| {
-            for _ in 0..parallel.min(count) {
-                scope.spawn(|| {
-                    while let Some(branch) = next_branch() {
-                        let result = execute_branch(opts, plan, &branch, live_budget, log_lock);
-                        finished
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .push((branch, result));
-                    }
-                });
-            }
-        });
-
-        let mut finished = finished
-            .into_inner()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        finished.sort_by(|(a, a_result), (b, b_result)| {
-            let key = |result: &Result<ExecutedLeg>| {
-                let score = result.as_ref().ok()?.verified_best.as_ref()?.0;
-                Some(match plan.direction {
-                    Direction::Minimize => score,
-                    Direction::Maximize => -score,
-                })
-            };
-            match (key(a_result), key(b_result)) {
-                (Some(x), Some(y)) => x.total_cmp(&y),
-                (x, y) => y.is_some().cmp(&x.is_some()),
-            }
-            .then(a.leg_number.cmp(&b.leg_number))
-        });
-        let legs: Vec<u32> = finished.iter().map(|(leg, _)| leg.leg_number).collect();
-        // Settle every branch even if one failed: the others' work is already paid for.
-        let mut first_error = None;
-        for (branch, result) in finished {
-            if let Err(err) = complete_assigned_leg(
-                opts,
-                plan,
-                pool,
-                live_budget.map(Arc::as_ref),
-                log_lock,
-                &branch,
-                result,
-            ) {
-                first_error.get_or_insert(err);
-            }
-        }
-        if opts.fork_keep_context {
-            // Without a promoted branch the leader's own session goes on.
-            let winner = pool
-                .0
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .state
-                .completed_legs
-                .iter()
-                .rev()
-                .find(|leg| leg.fork_round == Some(round) && leg.improved_incumbent)
-                .map(|leg| leg.leg);
-            lineage::settle(opts.state_dir, &legs, winner)?;
-        }
-        log_line(
-            log_lock,
-            &format!(
-                "fork round {round} closed · best = {}{unit}",
-                format_score(snapshot().0)
-            ),
-        );
-        if let Some(err) = first_error {
-            return Err(err);
-        }
+        round::run(opts, plan, pool, live_budget, log_lock, branches)?;
     }
 }
 
@@ -1057,19 +989,14 @@ fn run_solo_phase(
             .total_spent_usd;
         leg.reserved_cap = leg.reserved_cap.min(cap.saturating_sub(spent));
     }
-    let solo_opts = RunOptions {
-        leg_timeout_secs: opts.leg_timeout_secs.saturating_mul(u64::from(factor)),
-        leg_budget: opts.leg_budget.map(|limit| LegBudget {
-            evals: limit.evals.map(|evals| evals.saturating_mul(factor)),
-            minutes: limit.minutes.map(|minutes| minutes * f64::from(factor)),
-        }),
-        ..opts.clone()
-    };
-    let result = execute_branch(&solo_opts, plan, &leg, live_budget, log_lock);
-    complete_assigned_leg(&solo_opts, plan, pool, budget, log_lock, &leg, result)?;
-    if opts.fork_keep_context {
-        lineage::settle(opts.state_dir, &[leg.leg_number], Some(leg.leg_number))?;
-    }
+    round::run(
+        opts,
+        plan,
+        pool,
+        live_budget,
+        log_lock,
+        VecDeque::from([leg]),
+    )?;
     Ok(true)
 }
 
@@ -1080,10 +1007,12 @@ fn execute_branch(
     branch: &LegAssignment,
     live_budget: Option<&Arc<LivePoolBudget>>,
     log_lock: &Arc<Mutex<()>>,
+    on_worker_done: &dyn Fn(&ExecutedLeg),
 ) -> Result<ExecutedLeg> {
     let mut failures = 0_u32;
     loop {
-        let result = execute_assigned_leg(opts, plan, branch, live_budget, log_lock);
+        let result =
+            execute_assigned_leg(opts, plan, branch, live_budget, log_lock, on_worker_done);
         match result {
             Err(err) if is_retryable(&err, failures) => {
                 back_off(branch, &err, &mut failures, log_lock);
@@ -1151,7 +1080,8 @@ fn run_worker_slot(
         else {
             return Ok(());
         };
-        let leg_res = execute_assigned_leg(opts, plan, &assignment, live_budget, log_lock);
+        let leg_res = execute_assigned_leg(opts, plan, &assignment, live_budget, log_lock, &|_| {});
+        drop(remove_tree_force(&leg_scratch_dir(opts, &assignment)));
         match complete_assigned_leg(
             opts,
             plan,
@@ -1736,6 +1666,7 @@ fn build_slot_assignment(
                 reserved_cap,
                 fork_round: None,
                 fork_solo: false,
+                attempt: 0,
                 eval_reserve: Cell::new(0),
             }
         }
@@ -1754,6 +1685,7 @@ fn build_slot_assignment(
                 reserved_cap,
                 fork_round: None,
                 fork_solo: false,
+                attempt: 0,
                 eval_reserve: Cell::new(0),
             }
         }
@@ -1773,6 +1705,8 @@ fn dedup_consecutive_scores(scores: &[f64]) -> Vec<f64> {
     out
 }
 
+/// Stored in `state.json` from the moment a fork branch finishes until its round is settled.
+#[derive(Clone, Debug, Deserialize, Serialize)]
 struct ExecutedLeg {
     hint_tier: Option<HintTier>,
     target_hint: Option<f64>,
@@ -1788,12 +1722,15 @@ struct ExecutedLeg {
     kept_context: bool,
 }
 
+/// `on_worker_done` is called when the worker has stopped, before its candidate is verified. The
+/// verification needs only what is in `scratch/` by then, so it can be repeated by another run.
 fn execute_assigned_leg(
     opts: &RunOptions<'_>,
     plan: &Plan,
     assignment: &LegAssignment,
     live_budget: Option<&Arc<LivePoolBudget>>,
     log_lock: &Arc<Mutex<()>>,
+    on_worker_done: &dyn Fn(&ExecutedLeg),
 ) -> Result<ExecutedLeg> {
     let chosen_model = choose_leg_model(opts.models, assignment.leg_number.saturating_sub(1));
     let scratch_parent = opts.state_dir.join("scratch");
@@ -1920,6 +1857,46 @@ fn execute_assigned_leg(
         log_lock,
     );
     drop(staged.eval_server.take());
+    let saved_lineage = match staged.session_id.borrow().as_deref() {
+        Some(session_id) if opts.fork_keep_context && exec_res.is_ok() => lineage::save(
+            opts.state_dir,
+            assignment.leg_number,
+            &staged.work_dir,
+            &staged.isolated_home,
+            session_id,
+        ),
+        _ => Ok(()),
+    };
+    if let Err(error) = saved_lineage {
+        // The leg's result still counts; only its conversation cannot be continued.
+        eprintln!(
+            "nanoflush: could not keep the session of leg {:02}: {error}",
+            assignment.leg_number
+        );
+    }
+    let done = exec_res.map(
+        |(worker_and_ref_spent, stop_reason, referee_checks, turns)| ExecutedLeg {
+            hint_tier,
+            target_hint,
+            model_label: chosen_model.unwrap_or("default").to_owned(),
+            turns,
+            total_leg_spent: hint_cost.saturating_add(worker_and_ref_spent),
+            stop_reason,
+            referee_checks,
+            verified_best: None,
+            kit_files: staged
+                .kit_files
+                .as_ref()
+                .map(|files| u32::try_from(files.len()).unwrap_or(u32::MAX)),
+            worker_evals: (opts.leg_budget.is_some() || opts.eval_meter.cap().is_some())
+                .then(|| u32::try_from(staged.eval_control.worker_evals()).unwrap_or(u32::MAX)),
+            merge_parent: staged.merge_parent.clone(),
+            kept_context: staged.kept_context,
+        },
+    );
+    if let Ok(done) = &done {
+        on_worker_done(done);
+    }
     let verified_best = harvest_leg_candidates(
         opts,
         plan,
@@ -1927,9 +1904,6 @@ fn execute_assigned_leg(
         &staged.leg_root,
         seed_hash,
         assignment,
-        // Under an evaluation budget only candidates the worker spent an evaluation on count;
-        // harvesting its last unevaluated edit would hand it one extra read.
-        opts.leg_budget.is_none_or(|budget| budget.evals.is_none()),
     );
     if opts.swarm.rc2 {
         // Drafts are untrusted notes only. The normal checkpoint and verification
@@ -1943,54 +1917,21 @@ fn execute_assigned_leg(
             eprintln!("nanoflush: could not save the unfinished attempt: {error}");
         }
     }
-    let saved_lineage = match staged.session_id.borrow().as_deref() {
-        Some(session_id) if opts.fork_keep_context && exec_res.is_ok() => lineage::save(
-            opts.state_dir,
-            assignment.leg_number,
-            &staged.work_dir,
-            &staged.isolated_home,
-            session_id,
-        ),
-        _ => Ok(()),
-    };
-    drop(remove_tree_force(&staged.leg_root));
-    if let Err(error) = saved_lineage {
-        // The leg's result still counts; only its conversation cannot be continued.
-        eprintln!(
-            "nanoflush: could not keep the session of leg {:02}: {error}",
-            assignment.leg_number
-        );
-    }
-
-    let (worker_and_ref_spent, stop_reason, referee_checks, turns) = match exec_res {
-        Ok(ok) => ok,
+    match done {
+        // The caller removes the leg's folder once it has saved the result.
+        Ok(done) => Ok(ExecutedLeg {
+            verified_best,
+            ..done
+        }),
         Err(err) => {
+            drop(remove_tree_force(&staged.leg_root));
             if let Some((_, ref dir, _)) = verified_best {
                 drop(remove_tree_force(dir));
             }
             drop(remove_tree_force(&staged.host_leg_dir));
-            return Err(err);
+            Err(err)
         }
-    };
-
-    Ok(ExecutedLeg {
-        hint_tier,
-        target_hint,
-        model_label: chosen_model.unwrap_or("default").to_owned(),
-        turns,
-        total_leg_spent: hint_cost.saturating_add(worker_and_ref_spent),
-        stop_reason,
-        referee_checks,
-        verified_best,
-        kit_files: staged
-            .kit_files
-            .as_ref()
-            .map(|files| u32::try_from(files.len()).unwrap_or(u32::MAX)),
-        worker_evals: (opts.leg_budget.is_some() || opts.eval_meter.cap().is_some())
-            .then(|| u32::try_from(staged.eval_control.worker_evals()).unwrap_or(u32::MAX)),
-        merge_parent: staged.merge_parent,
-        kept_context: staged.kept_context,
-    })
+    }
 }
 
 fn log_leg_start(
@@ -2372,6 +2313,10 @@ fn complete_assigned_leg(
     };
 
     guard.state.completed_legs.push(record.clone());
+    if let Some(open) = &mut guard.state.open_round {
+        open.mark_settled(record.leg);
+    }
+    // The one step that settles the leg. Everything after it is repeated or skipped on a restart.
     write_json_atomic(&opts.state_dir.join("state.json"), &guard.state)?;
     if newly_improved_global {
         install_new_incumbent(opts, plan)?;
@@ -2813,6 +2758,23 @@ fn save_unfinished(
     fs::rename(&tmp, &dest).map_err(|e| Error::io("save unfinished attempt", &dest, e))
 }
 
+/// The worker's own folder. A leg that starts again after a kill gets a new one, because the old
+/// worker may have outlived the runner and must not reach the new one's evaluation server.
+fn leg_scratch_dir(opts: &RunOptions<'_>, assignment: &LegAssignment) -> PathBuf {
+    let name = if opts.fork_keep_context {
+        // A session can only be continued in the folder it was started in.
+        lineage::LINEAGE_LEG_DIR.to_owned()
+    } else if assignment.attempt == 0 {
+        format!("leg-{:04}", assignment.leg_number)
+    } else {
+        format!(
+            "leg-{:04}-retry-{}",
+            assignment.leg_number, assignment.attempt
+        )
+    };
+    opts.state_dir.join("scratch").join(name)
+}
+
 fn stage_clean_leg<'a>(
     opts: &RunOptions<'_>,
     plan: &Plan,
@@ -2825,11 +2787,7 @@ fn stage_clean_leg<'a>(
     let (hint_tier, target, merge_parent) = setup;
     let state_dir = opts.state_dir;
     let base_dir = state_dir.join("base");
-    let leg_root = state_dir.join("scratch").join(if opts.fork_keep_context {
-        lineage::LINEAGE_LEG_DIR.to_owned()
-    } else {
-        format!("leg-{:04}", assignment.leg_number)
-    });
+    let leg_root = leg_scratch_dir(opts, assignment);
     let host_leg_dir = state_dir
         .join("scratch")
         .join(format!("host-leg-{:04}", assignment.leg_number));
@@ -3291,10 +3249,12 @@ fn harvest_leg_candidates(
     leg_root: &Path,
     seed_hash: Option<u64>,
     assignment: &LegAssignment,
-    include_work_dir: bool,
 ) -> Option<(f64, PathBuf, u64)> {
     let state_dir = opts.state_dir;
     let leg_number = assignment.leg_number;
+    // Under an evaluation budget only candidates the worker spent an evaluation on count;
+    // harvesting its last unevaluated edit would hand it one extra read.
+    let include_work_dir = opts.leg_budget.is_none_or(|budget| budget.evals.is_none());
     let base_dir = state_dir.join("base");
     let verify_scratch = state_dir
         .join("scratch")
