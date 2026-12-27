@@ -316,6 +316,11 @@ fn persist_initialized_state(
     plan: &Plan,
     preserve_setup_log: bool,
 ) -> Result<()> {
+    // First: with --reinit these describe the files that are replaced below, and a run without a
+    // plan is set up again from the start.
+    for old in ["plan.json", "state.json", "best.next"] {
+        remove_tree_force(&state_dir.join(old))?;
+    }
     remove_tree_force(&state_dir.join("islands"))?;
     remove_tree_force(&state_dir.join("scratch"))?;
     remove_tree_force(&state_dir.join("history.jsonl"))?;

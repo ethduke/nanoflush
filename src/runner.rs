@@ -26,6 +26,7 @@ use crate::{
     },
     lineage,
     plan::{Direction, HintTier, Plan, SwarmMode, TargetChoice, format_score, select_hint_tier},
+    promotion,
     referee::{
         DEFAULT_BASE_PLATEAU_THRESHOLD, RefereeCheckRecord, StretchHintRequest,
         generate_dynamic_stretch_target,
@@ -176,6 +177,9 @@ pub struct IslandState {
     pub consecutive_stalls: u32,
     pub spent_usd: NanoUsd,
     pub score_history: Vec<f64>,
+    /// Exact fingerprint of the last files promoted into this island's `best/`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best_files: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -183,6 +187,10 @@ pub struct RunState {
     pub incumbent_score: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incumbent_leg: Option<u32>,
+    /// Exact fingerprint of the last files promoted into `best/`. It is what ties those files to
+    /// `incumbent_score` when a run is killed during the promotion.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incumbent_files: Option<String>,
     #[serde(default)]
     pub pool_consecutive_stalls: u32,
     pub total_spent_usd: NanoUsd,
@@ -211,6 +219,7 @@ impl RunState {
         Self {
             incumbent_score: baseline_score,
             incumbent_leg: None,
+            incumbent_files: None,
             pool_consecutive_stalls: 0,
             total_spent_usd: setup_cost,
             islands: Vec::new(),
@@ -395,6 +404,7 @@ pub(crate) fn run_research_loop(
     validate_kit_option(opts, plan)?;
 
     let worker_count = usize::try_from(opts.workers).unwrap_or(1);
+    finish_interrupted_writes(opts, plan, state, err_out)?;
     ensure_islands_initialized(opts, plan, state, worker_count, err_out)?;
     check_rules_cmd_on_current_best(opts, plan)?;
     calibrate_noise(opts, plan, state, err_out)?;
@@ -508,6 +518,54 @@ pub(crate) fn run_research_loop(
         state.completed_legs.len()
     )
     .map_err(|err| Error::io("write final summary", Path::new("stderr"), err))
+}
+
+/// Completes what a killed run had already committed to `state.json` but not yet written elsewhere:
+/// the files of a promotion, and the ledger line of the last leg.
+fn finish_interrupted_writes(
+    opts: &RunOptions<'_>,
+    plan: &Plan,
+    state: &RunState,
+    err_out: &mut dyn Write,
+) -> Result<()> {
+    let workspace = opts.apply_to_workspace.then_some(opts.workspace);
+    if promotion::recover(
+        &opts.state_dir.join("best"),
+        &plan.keep,
+        state.incumbent_files.as_deref(),
+        workspace,
+    )? {
+        writeln!(
+            err_out,
+            "nanoflush: finished an interrupted promotion · best = {}{}",
+            format_score(state.incumbent_score),
+            unit_pad(&plan.unit)
+        )
+        .map_err(|err| Error::io("write recovery notice", Path::new("stderr"), err))?;
+    }
+    for island in &state.islands {
+        promotion::recover(
+            &island_dir(opts.state_dir, island.island).join("best"),
+            &plan.keep,
+            island.best_files.as_deref(),
+            None,
+        )?;
+    }
+    let Some(last) = state.completed_legs.last() else {
+        return Ok(());
+    };
+    // Legs are settled one at a time, so at most the last one can be missing.
+    let last_logged = fs::read_to_string(opts.state_dir.join("history.jsonl"))
+        .unwrap_or_default()
+        .lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|line| line.get("event").is_none())
+        .and_then(|line| line.get("leg")?.as_u64());
+    if last_logged == Some(u64::from(last.leg)) {
+        return Ok(());
+    }
+    append_history_record(opts.state_dir, last)
 }
 
 /// Rejects a `--kit` that is not a directory or that would collide with a repository path or a
@@ -692,6 +750,7 @@ fn ensure_islands_initialized(
         .map_err(|err| Error::io("create global best dir", &global_best_dir, err))?;
 
     let mut verified_seeds: Vec<(PathBuf, f64, u64)> = Vec::new();
+    let mut seed_promoted = false;
     for (idx, seed_dir) in opts.seed_dirs.iter().enumerate() {
         if !opts.eval_meter.take_free(1) {
             return Err(Error::Usage(
@@ -716,11 +775,9 @@ fn ensure_islands_initialized(
         )
         .map_err(|err| Error::io("write seed verify notice", Path::new("stderr"), err))?;
         if plan.direction.is_better(eval.score, state.incumbent_score) {
-            overlay_keep_files(seed_dir, &global_best_dir, &plan.keep)?;
-            if opts.apply_to_workspace {
-                overlay_keep_files(seed_dir, opts.workspace, &plan.keep)?;
-            }
+            state.incumbent_files = Some(stage_new_incumbent(opts, plan, seed_dir)?);
             state.incumbent_score = eval.score;
+            seed_promoted = true;
         }
         verified_seeds.push((seed_dir.clone(), eval.score, h));
     }
@@ -750,9 +807,14 @@ fn ensure_islands_initialized(
             consecutive_stalls: 0,
             spent_usd: NanoUsd::ZERO,
             score_history: vec![init_score],
+            best_files: None,
         });
     }
-    write_json_atomic(&opts.state_dir.join("state.json"), state)
+    write_json_atomic(&opts.state_dir.join("state.json"), state)?;
+    if seed_promoted {
+        install_new_incumbent(opts, plan)?;
+    }
+    Ok(())
 }
 
 fn island_dir(state_dir: &Path, island_id: u32) -> PathBuf {
@@ -1552,9 +1614,12 @@ fn verify_and_promote_inflight_candidates(
             {
                 let winner_hash =
                     hash_keep_files(&cand.stage_dir, &plan.keep, opts.swarm.rc2).unwrap_or(0);
-                if let Err(err) = promote_new_incumbent(opts, plan, &cand.stage_dir) {
-                    drop(remove_tree_force(&cand.stage_dir));
-                    return Err(err);
+                match stage_new_incumbent(opts, plan, &cand.stage_dir) {
+                    Ok(files) => guard.state.incumbent_files = Some(files),
+                    Err(err) => {
+                        drop(remove_tree_force(&cand.stage_dir));
+                        return Err(err);
+                    }
                 }
                 guard.state.incumbent_score = recorded;
                 guard.state.incumbent_leg = Some(cand.inflight_leg);
@@ -1567,6 +1632,7 @@ fn verify_and_promote_inflight_candidates(
                 guard.state.evals_used = opts.eval_meter.used();
                 if let Err(err) =
                     write_json_atomic(&opts.state_dir.join("state.json"), &guard.state)
+                        .and_then(|()| install_new_incumbent(opts, plan))
                 {
                     drop(remove_tree_force(&cand.stage_dir));
                     return Err(err);
@@ -2173,6 +2239,8 @@ fn complete_assigned_leg(
     let mut newly_improved_global = false;
     let leg_best_score = executed.verified_best.as_ref().map(|(s, _, _)| *s);
     let leg_best_hash = executed.verified_best.as_ref().map(|(_, _, hash)| *hash);
+    let isl_best_dir = island_dir(opts.state_dir, island_id).join("best");
+    let mut island_staged = false;
 
     if let Some((score, ref winner_dir, winner_hash)) = executed.verified_best {
         let beat_starting_seed = plan.direction.is_better(score, assignment.starting_score);
@@ -2203,8 +2271,9 @@ fn complete_assigned_leg(
         if (island_eligible && plan.direction.is_better(score, island_prev) && island_gate_ok)
             || already_credited_island
         {
-            let isl_best_dir = island_dir(opts.state_dir, island_id).join("best");
-            overlay_keep_files(winner_dir, &isl_best_dir, &plan.keep)?;
+            guard.state.islands[slot_idx].best_files =
+                Some(promotion::stage(&isl_best_dir, winner_dir, &plan.keep)?);
+            island_staged = true;
             if !already_credited_island {
                 guard.state.islands[slot_idx].best_score = promoted_score(
                     &gate_verdicts,
@@ -2221,7 +2290,7 @@ fn complete_assigned_leg(
             && ((score - guard.state.incumbent_score).abs() <= 1e-9
                 || (gate_on && winner_hash == guard.global_best_hash));
         if beats_global && global_gate_ok {
-            promote_new_incumbent(opts, plan, winner_dir)?;
+            guard.state.incumbent_files = Some(stage_new_incumbent(opts, plan, winner_dir)?);
             let recorded = promoted_score(&gate_verdicts, guard.global_best_hash, score);
             guard.state.incumbent_score = recorded;
             guard.state.incumbent_leg = Some(assignment.leg_number);
@@ -2239,7 +2308,6 @@ fn complete_assigned_leg(
                 improved_island = true;
             }
         }
-        drop(remove_tree_force(winner_dir));
     }
 
     if improved_island {
@@ -2305,7 +2373,16 @@ fn complete_assigned_leg(
 
     guard.state.completed_legs.push(record.clone());
     write_json_atomic(&opts.state_dir.join("state.json"), &guard.state)?;
+    if newly_improved_global {
+        install_new_incumbent(opts, plan)?;
+    }
+    if island_staged {
+        promotion::install(&isl_best_dir, &plan.keep, None)?;
+    }
     append_history_record(opts.state_dir, &record)?;
+    if let Some((_, winner_dir, _)) = &executed.verified_best {
+        drop(remove_tree_force(winner_dir));
+    }
     let incumbent_now = guard.state.incumbent_score;
     drop(guard);
     drop(remove_tree_force(&host_cp_dir));
@@ -3287,15 +3364,18 @@ fn harvest_leg_candidates(
     best
 }
 
-fn promote_new_incumbent(opts: &RunOptions<'_>, plan: &Plan, winner_dir: &Path) -> Result<()> {
-    let best_dir = opts.state_dir.join("best");
-    fs::create_dir_all(&best_dir)
-        .map_err(|err| Error::io("create best snapshot dir", &best_dir, err))?;
-    overlay_keep_files(winner_dir, &best_dir, &plan.keep)?;
-    if opts.apply_to_workspace {
-        overlay_keep_files(winner_dir, opts.workspace, &plan.keep)?;
-    }
-    Ok(())
+/// First half of a promotion: the caller records the returned fingerprint in `state.json`, writes
+/// it, and then calls [`install_new_incumbent`].
+fn stage_new_incumbent(opts: &RunOptions<'_>, plan: &Plan, winner_dir: &Path) -> Result<String> {
+    promotion::stage(&opts.state_dir.join("best"), winner_dir, &plan.keep)
+}
+
+fn install_new_incumbent(opts: &RunOptions<'_>, plan: &Plan) -> Result<()> {
+    promotion::install(
+        &opts.state_dir.join("best"),
+        &plan.keep,
+        opts.apply_to_workspace.then_some(opts.workspace),
+    )
 }
 
 const KIT_PROMPT_FILES_MAX: usize = 24;

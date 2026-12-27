@@ -28,6 +28,7 @@ pub mod error;
 pub mod eval;
 mod lineage;
 pub mod plan;
+mod promotion;
 pub(crate) mod rc2;
 pub mod referee;
 pub(crate) mod runner;

@@ -14,6 +14,7 @@ use crate::{
     error::{Error, Result},
     eval::{EvalMeter, current_unix_ms, evaluate_clean, run_worker_eval, run_worker_eval_via_ipc},
     plan::{Direction, Plan, SwarmMode, TargetChoice, format_score},
+    promotion,
     referee::{DEFAULT_REFEREE_THINKING, DEFAULT_REFEREE_WALL_INTERVAL_SECS},
     runner::{
         LegBudget, PairedGate, RunOptions, RunState, SwarmRules, append_history_line,
@@ -1023,7 +1024,12 @@ fn cmd_eval(parsed: &ParsedArgs, out: &mut dyn Write) -> Result<()> {
         return Err(Error::Usage("--eval-timeout must be >= 1".to_owned()));
     }
     let candidate_dir = if parsed.flag("best") {
-        state_dir.join("best")
+        let state = load_or_init_state(&state_dir, plan.baseline_score, NanoUsd::ZERO)?;
+        promotion::committed_dir(
+            &state_dir.join("best"),
+            &plan.keep,
+            state.incumbent_files.as_deref(),
+        )
     } else {
         workspace
     };
