@@ -8,6 +8,29 @@ The agent starts the next session with the best file.
 This fork of [NanoClimb 0.4.0](https://github.com/paradigmxyz/nanoclimb/tree/bd6ecb1) adds two optional search methods.
 The default search uses the NanoClimb rules.
 
+## Leading experiment
+
+**RC2 is our leading experimental version. RC0 remains the control.**
+Use `--rc2` to opt in. The default CLI behavior is unchanged.
+
+RC2 found a working improvement earlier on the VLIW task. By 75 seconds,
+seven of ten RC2 trials had beaten the starter, compared with three of ten
+historical RC0 trials. Four of RC0's five stalled starts improved in session two.
+
+| Median cycles after | RC0 | RC2 | RC2 reduction |
+|---|---:|---:|---:|
+| Session 1 | 83,631.5 | 18,690 | 77.7% |
+| Session 2 | 15,480 | 13,154.5 | 15.0% |
+| Session 3 | 14,157.5 | 12,924.5 | 8.7% |
+
+Lower scores are better. The first median gap looks especially large because
+exactly half of RC0's trials stayed at the starter. All final scores reproduced
+on the frozen grader. One RC2 program failed the separate developer tests.
+This historical comparison covers one task and ten trials per version.
+
+[Why the gap narrowed across 60 sessions](experiments/results/rc0-rc2-history/README.md)
+· [16-session refinement and the 2,139-cycle result](experiments/results/rc0-rc2-history/README.md#refining-one-verified-solution-for-16-sessions)
+
 ## Preliminary results
 
 **RC1 did not repeat the 58% reduction in cycles from the pilot.**
