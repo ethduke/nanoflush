@@ -31,6 +31,13 @@ This historical comparison covers one task and ten trials per version.
 [Why the gap narrowed across 60 sessions](experiments/results/rc0-rc2-history/README.md)
 · [16-session refinement and the 2,139-cycle result](experiments/results/rc0-rc2-history/README.md#refining-one-verified-solution-for-16-sessions)
 
+## The 10,616 → 2,734 cycle improvement from one architectural correction
+
+In a separate VLIW run, a shared address register serialized independent
+blocks. Allocating a private value address per block reduced simulated
+cycles by 74.2% in a post-run diagnostic. The agent finished at 10,616.
+[See the controlled experiment and measurements](experiments/results/register-reuse/README.md).
+
 ## Preliminary results
 
 **RC1 did not repeat the 58% reduction in cycles from the pilot.**
