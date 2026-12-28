@@ -1,5 +1,6 @@
 //! Kills the runner itself (`SIGKILL`) while a mock agent works, starts it again with the same
-//! command, and compares the result with a twin run that was never touched.
+//! command, and compares the result with a twin run that was never touched. The evaluator and the
+//! mock agent keep their own books, which the runner's count of evaluations and dollars must match.
 //!
 //! `NANOFLUSH_KILL_TRIALS` and `NANOFLUSH_KILL_SEED` make the random part longer or different.
 #![cfg(unix)]
@@ -24,7 +25,8 @@ const VERIFY: &str = r"
 import os, solver, time
 cycles = solver.cycles()
 assert int(open('table.txt').read()) == cycles, 'the two files are from different versions'
-if 'NANOFLUSH_TEST_EVALS' in os.environ:
+# The baseline is not counted. It is read before there is a plan, again if a kill hits the setup.
+if os.path.exists(os.environ.get('NANOFLUSH_TEST_PLAN', '')):
     with open(os.environ['NANOFLUSH_TEST_EVALS'], 'a') as log:
         log.write('x')
 if 'NANOFLUSH_TEST_SLOW_VERIFY' in os.environ:
@@ -56,6 +58,9 @@ def emit(kind, payload):
 def write(cycles):
     open("solver.py", "w").write(f"def cycles():\n    return {cycles}\n")
     open("table.txt", "w").write(f"{cycles}\n")
+def note(mark):
+    with open(dump / "calls", "a") as log:
+        log.write(mark)
 def pause(seconds):
     time.sleep(seconds)
     if os.getppid() != runner:
@@ -64,6 +69,15 @@ def pause(seconds):
             write(1)
             subprocess.run(["nanoclimb-eval"], capture_output=True)
         sys.exit(1)
+def call(index, seconds):
+    note("s")
+    emit("model.call.started", {"call_index": index, "model": "claude-opus-5-5"})
+    pause(max(seconds, 0.03))
+    note("S") # The runner was still alive, so it knows of the call.
+    note("c")
+    emit("model.call.completed", {"call_index": index, "model": "claude-opus-5-5", "usage": {"input_tokens": 500, "output_tokens": 50, "cost": 0.125}})
+    pause(0.03)
+    note("C")
 seed = int(open("table.txt").read())
 resumed = args[args.index("--resume") + 1] if "--resume" in args else None
 sessions = pathlib.Path(os.environ["NANOCODE_HOME"]) / "sessions"
@@ -72,17 +86,26 @@ history = json.loads((sessions / resumed).read_text()) if resumed else []
 draw = hashlib.sha256(json.dumps([seed, slot, history]).encode()).digest()
 sid = resumed or f"s-{draw.hex()[:12]}"
 emit("input.accepted", {"session_id": sid, "turn_id": "t", "item_id": "i", "kind": "prompt"})
-pause(draw[0] / 1000)
+call(1, draw[0] / 1000)
 cycles = seed + 20 - draw[1] % 100
 write(cycles)
 subprocess.run(["nanoclimb-eval"], capture_output=True)
 emit("tool.call", {"call_id": "c", "tool": "Bash", "arguments": {"command": "nanoclimb-eval"}, "model_call_index": 1})
-pause(draw[2] / 2000 + float(os.environ.get("NANOFLUSH_TEST_HOLD_" + slot, 0)))
+call(2, draw[2] / 2000 + float(os.environ.get("NANOFLUSH_TEST_HOLD_" + slot, 0)))
 (dump / "worker-done").write_text("x")
 (sessions / sid).write_text(json.dumps(history + [cycles]))
-emit("model.call.completed", {"call_index": 1, "model": "claude-opus-5-5", "usage": {"input_tokens": 500, "output_tokens": 50, "cost": 0.25}})
 emit("run.completed", {"status": "completed", "cost_usd": 0.25})
 "#;
+
+const CALL_USD: f64 = 0.125;
+
+fn usd(value: &Value) -> f64 {
+    value.as_str().map_or(0.0, |raw| raw.parse().unwrap())
+}
+
+fn float(count: impl TryInto<u32, Error: std::fmt::Debug>) -> f64 {
+    f64::from(count.try_into().unwrap())
+}
 
 fn write_script(path: &Path, body: &str) {
     use std::os::unix::fs::PermissionsExt as _;
@@ -139,6 +162,7 @@ impl Arm {
         command
             .env("NANOFLUSH_TEST_DUMP", self.root.join("dump"))
             .env("NANOFLUSH_TEST_EVALS", self.root.join("evals"))
+            .env("NANOFLUSH_TEST_PLAN", self.state_dir().join("plan.json"))
             .arg("--cd")
             .arg(self.repo())
             .arg("--nc")
@@ -239,17 +263,27 @@ impl Arm {
                 .unwrap();
         assert!(state.get("open_round").is_none(), "{state}");
         assert!(!self.state_dir().join("best.next").exists());
+        assert!(!self.state_dir().join("usage.json").exists());
         let mut result = BTreeMap::new();
         for key in [
             "incumbent_score",
             "incumbent_leg",
             "incumbent_files",
-            "total_spent_usd",
             "completed_legs",
             "islands",
         ] {
             result.insert(key.to_owned(), state[key].clone());
         }
+        // Killed sessions cost extra, which is kept apart from what the finished ones cost.
+        for island in result
+            .get_mut("islands")
+            .and_then(Value::as_array_mut)
+            .unwrap()
+        {
+            island["spent_usd"].take();
+        }
+        let finished = usd(&state["total_spent_usd"]) - usd(&state["unfinished_spend_usd"]);
+        result.insert("spent on finished legs".to_owned(), Value::from(finished));
         let history: Vec<Value> = fs::read_to_string(self.state_dir().join("history.jsonl"))
             .unwrap()
             .lines()
@@ -273,13 +307,39 @@ impl Arm {
         result
     }
 
+    fn makes_its_next_call_after(&self, spent_usd: &Value) -> bool {
+        let usage = fs::read(self.state_dir().join("usage.json")).unwrap_or_default();
+        serde_json::from_slice::<Value>(&usage)
+            .is_ok_and(|usage| usage["unpriced_calls"] == 1 && usage["spent_usd"] == *spent_usd)
+    }
+
     fn evals_made(&self) -> u64 {
-        // One of them is the baseline, which the run does not count.
-        fs::read(self.root.join("evals")).map_or(0, |log| log.len() as u64) - 1
+        fs::read(self.root.join("evals")).map_or(0, |log| log.len() as u64)
     }
 
     fn evals_counted(&self) -> u64 {
         self.status().unwrap()["evals_used"].as_u64().unwrap()
+    }
+
+    /// The runner's books against those of the evaluator and the mock agent, after `kills` kills
+    /// of a runner with `workers` workers. Returns the evaluations counted but not made.
+    fn assert_books_match(&self, kills: u64, workers: u64) -> u64 {
+        let status = self.status().unwrap();
+        let context = format!("{status}\n{}", self.log());
+        // Counted first, made second: a kill in between costs one evaluation, and never gives one.
+        let (made, counted) = (self.evals_made(), self.evals_counted());
+        assert!(made <= counted, "{made} made, {counted} counted: {context}");
+        assert!(counted <= made + kills * workers, "{made} made: {context}");
+
+        let calls = fs::read_to_string(self.root.join("dump/calls")).unwrap_or_default();
+        let count = |mark| float(calls.matches(mark).count());
+        let priced = usd(&status["total_spent_usd"]) / CALL_USD;
+        let unpriced = status["unpriced_calls"].as_f64().unwrap();
+        assert!(count('C') <= priced && priced <= count('c'), "{context}");
+        let known = priced + unpriced;
+        assert!(count('S') <= known && known <= count('s'), "{context}");
+        assert!(unpriced <= float(kills * workers), "{context}");
+        counted - made
     }
 }
 
@@ -329,14 +389,15 @@ fn killed_runs_match_their_twin(label: &str, rules: &[&'static str], legs: usize
     twin.finish();
     let length = u64::try_from(started.elapsed().as_millis()).unwrap();
     let expected = twin.result();
-    assert_eq!(twin.evals_counted(), twin.evals_made());
+    assert_eq!(twin.assert_books_match(0, 1), 0);
 
     let seed = setting("NANOFLUSH_KILL_SEED", 1);
-    let (mut kills, mut kept, mut uncounted) = (0, 0, 0);
+    let (mut kills, mut kept, mut unused) = (0, 0, 0);
     for trial in 0..setting("NANOFLUSH_KILL_TRIALS", 3) {
         let mut random = Random(seed.wrapping_mul(1_000_003).wrapping_add(trial));
         let arm = Arm::new(&format!("{label}-{trial}"), rules, legs);
         let context = format!("{label} seed {seed} trial {trial}");
+        let before_trial = kills;
         for _ in 0..=random.below(4) {
             let mut runner = arm.start();
             thread::sleep(Duration::from_millis(random.below(length)));
@@ -360,12 +421,11 @@ fn killed_runs_match_their_twin(label: &str, rules: &[&'static str], legs: usize
         }
         arm.finish();
         assert_eq!(arm.result(), expected, "{context}\n{}", arm.log());
-        // The runner cannot know what a killed branch had used since the last save.
-        assert!(arm.evals_counted() <= arm.evals_made(), "{context}");
-        uncounted += arm.evals_made() - arm.evals_counted();
+        unused += arm.assert_books_match(kills - before_trial, 3);
     }
     println!(
-        "{label}: {kills} kills, {kept} finished branches kept, {uncounted} evaluations uncounted"
+        "{label}: {kills} kills, {kept} finished branches kept, {unused} evaluations counted but \
+         cut off before they started"
     );
 }
 
@@ -419,8 +479,104 @@ fn best_files_match_their_score_after_a_kill_in_every_swarm_mode() {
             arm.finish();
             arm.result();
             arm.assert_best_matches_state();
+            arm.assert_books_match(4, 2);
         }
     }
+}
+
+const MODES: [(&str, &[&str]); 4] = [
+    ("fork", &["--fork", "3", "--paired-reads", "1"]),
+    ("plain", &["--rc2", "--paired-reads", "1"]),
+    ("greedy", &["--workers", "3"]),
+    ("isolated", &["--workers", "3", "--swarm-mode", "isolated"]),
+];
+
+/// Kills a run with a budget again and again, then lets it end.
+fn spend_with_kills(label: &str, rules: &[&'static str], trial: u64) -> (Arm, u64) {
+    let seed = setting("NANOFLUSH_KILL_SEED", 1);
+    let mut random = Random(seed.wrapping_mul(9_000_011).wrapping_add(trial));
+    let arm = Arm::new(&format!("{label}-{trial}"), rules, 500);
+    let mut kills = 0;
+    for _ in 0..10 {
+        let mut runner = arm.start();
+        thread::sleep(Duration::from_millis(random.below(1_200)));
+        if runner.try_wait().unwrap().is_some() {
+            break;
+        }
+        kill(runner);
+        kills += 1;
+    }
+    arm.finish();
+    (arm, kills)
+}
+
+#[test]
+fn kills_do_not_stretch_the_evaluation_budget() {
+    for (mode, rules) in MODES {
+        let rules = [rules, &["--eval-budget", "30"]].concat();
+        for trial in 0..setting("NANOFLUSH_KILL_TRIALS", 3).div_ceil(3) {
+            let (arm, kills) = spend_with_kills(&format!("evals-{mode}"), &rules, trial);
+            arm.assert_books_match(kills, 3);
+            let counted = arm.evals_counted();
+            assert!((20..=30).contains(&counted), "{counted}: {}", arm.log());
+            println!("{mode}: {kills} kills, {counted} of 30 evaluations");
+        }
+    }
+}
+
+#[test]
+fn kills_do_not_stretch_the_dollar_budget() {
+    for (mode, rules) in MODES {
+        let rules = [rules, &["--budget-usd", "4"]].concat();
+        for trial in 0..setting("NANOFLUSH_KILL_TRIALS", 3).div_ceil(3) {
+            let (arm, kills) = spend_with_kills(&format!("usd-{mode}"), &rules, trial);
+            arm.assert_books_match(kills, 3);
+            // Three workers can each finish one more call than the budget pays for.
+            let spent = usd(&arm.status().unwrap()["total_spent_usd"]);
+            assert!(spent <= 4.0 + 3.0 * CALL_USD, "{spent}: {}", arm.log());
+            println!("{mode}: {kills} kills, ${spent} of $4");
+        }
+    }
+}
+
+/// `status` answers for a killed run before it is resumed, and asking changes nothing.
+#[test]
+fn status_counts_what_a_killed_run_had_not_saved() {
+    let mut arm = Arm::new("status", &["--fork", "2"], 2);
+    arm.hold = Some((1, 30.0));
+    let runner = arm.start();
+    wait_until("branch 1 finishes, branch 2 calls again", || {
+        arm.finished_legs() == [1]
+            && arm.makes_its_next_call_after(&serde_json::json!(["0.25", "0.125"]))
+            && arm.evals_counted() == 3
+    });
+    kill(runner);
+    let before = fs::read(arm.state_dir().join("state.json")).unwrap();
+    for _ in 0..2 {
+        let status = arm.status().unwrap();
+        assert_eq!(status["evals_used"], 3, "two worker reads and one check");
+        assert_eq!(status["total_spent_usd"], "0.375");
+        assert_eq!(status["unfinished_spend_usd"], "0.125");
+        assert_eq!(status["unpriced_calls"], 1);
+    }
+    assert_eq!(
+        fs::read(arm.state_dir().join("state.json")).unwrap(),
+        before
+    );
+
+    arm.hold = None;
+    arm.finish();
+    assert!(
+        arm.log().contains(
+            "evaluation(s) and $0.13 · 1 model call(s) cut off before their cost was known"
+        ),
+        "{}",
+        arm.log()
+    );
+    let status = arm.status().unwrap();
+    assert_eq!(status["total_spent_usd"], "0.625");
+    assert_eq!(status["unfinished_spend_usd"], "0.125");
+    assert_eq!(status["unpriced_calls"], 1);
 }
 
 #[test]
@@ -477,6 +633,61 @@ fn killed_during_verification(label: &str, rules: &[&'static str]) {
     assert_eq!(arm.finished_legs(), [1]);
 
     arm.slow_verify = false;
+    arm.finish();
+    assert_eq!(arm.starts(1), 1, "the worker is not paid for twice");
+    assert_eq!(arm.result(), twin.result());
+}
+
+#[test]
+fn branches_that_start_again_share_what_the_kill_left() {
+    let rules = ["--fork", "2", "--workers", "1", "--budget-usd", "4"];
+    let mut arm = Arm::new("share", &rules, 2);
+    arm.hold = Some((0, 30.0));
+    let runner = arm.start();
+    wait_until("branch 1 has paid for a call", || {
+        arm.makes_its_next_call_after(&serde_json::json!(["0.125"]))
+    });
+    kill(runner);
+    arm.hold = None;
+    arm.finish();
+    let caps: Vec<_> = arm
+        .log()
+        .lines()
+        .filter_map(|line| line.split_once(" · cap = "))
+        .map(|(_, cap)| cap.to_owned())
+        .collect();
+    assert_eq!(caps, ["$2.00", "$1.94", "$1.94"], "{}", arm.log());
+}
+
+/// Without the kill the budget would have been just enough.
+#[test]
+fn a_better_candidate_waits_when_the_kill_used_up_its_verification() {
+    let rules = ["--rc2", "--eval-budget", "2"];
+    let twin = Arm::new("wait-twin", &rules, 1);
+    twin.finish();
+
+    let mut arm = Arm::new("wait", &rules, 1);
+    arm.slow_verify = true;
+    let runner = arm.start();
+    wait_until("the runner verifies a candidate", || {
+        arm.root.join("dump/verifying").exists()
+    });
+    kill(runner);
+
+    arm.slow_verify = false;
+    for _ in 0..2 {
+        arm.finish();
+        assert!(
+            arm.log()
+                .contains("start again with a higher --eval-budget"),
+            "{}",
+            arm.log()
+        );
+        assert_eq!(arm.finished_legs(), [1]);
+        assert_eq!(arm.evals_counted(), 2);
+        assert_eq!(arm.status().unwrap()["incumbent_score"], 100_000.0);
+    }
+    arm.rules = vec!["--rc2", "--eval-budget", "3", "--change-rules"];
     arm.finish();
     assert_eq!(arm.starts(1), 1, "the worker is not paid for twice");
     assert_eq!(arm.result(), twin.result());
