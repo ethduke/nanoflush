@@ -33,6 +33,7 @@ use crate::{
     },
     settings::ForkSettings,
     setup::load_plan,
+    usage::{self, UsageLog},
     verifier::{VerifierOutcome, VerifierRequest, run_verifier},
     workspace::{
         IsolatedAgentHome, KIT_DIR_NAME, KitExtra, copy_clean_tree, hash_keep_files,
@@ -197,6 +198,14 @@ pub struct RunState {
     #[serde(default)]
     pub pool_consecutive_stalls: u32,
     pub total_spent_usd: NanoUsd,
+    /// The part of `total_spent_usd` that is in no leg's record: sessions that were killed or
+    /// failed.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub unfinished_spend_usd: NanoUsd,
+    /// Model calls that were running when a run was killed. nanocode reports a cost only once a
+    /// call is over, so these are missing from `total_spent_usd`.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub unpriced_calls: u32,
     #[serde(default)]
     pub islands: Vec<IslandState>,
     pub completed_legs: Vec<LegRecord>,
@@ -221,6 +230,10 @@ pub struct RunState {
     pub open_round: Option<OpenRound>,
 }
 
+fn is_default<T: Default + PartialEq>(value: &T) -> bool {
+    *value == T::default()
+}
+
 impl RunState {
     pub const fn initial(baseline_score: f64, setup_cost: NanoUsd) -> Self {
         Self {
@@ -229,6 +242,8 @@ impl RunState {
             incumbent_files: None,
             pool_consecutive_stalls: 0,
             total_spent_usd: setup_cost,
+            unfinished_spend_usd: NanoUsd::ZERO,
+            unpriced_calls: 0,
             islands: Vec::new(),
             completed_legs: Vec::new(),
             evals_used: 0,
@@ -237,6 +252,19 @@ impl RunState {
             refused_pairs: Vec::new(),
             open_round: None,
         }
+    }
+
+    pub(crate) fn add_spend(&mut self, island_idx: usize, spent: NanoUsd) {
+        self.total_spent_usd = self.total_spent_usd.saturating_add(spent);
+        if let Some(island) = self.islands.get_mut(island_idx) {
+            island.spent_usd = island.spent_usd.saturating_add(spent);
+        }
+    }
+
+    /// Adds what a session spent that will have no leg record.
+    pub(crate) fn add_unfinished_spend(&mut self, island_idx: usize, spent: NanoUsd) {
+        self.add_spend(island_idx, spent);
+        self.unfinished_spend_usd = self.unfinished_spend_usd.saturating_add(spent);
     }
 
     fn was_refused(&self, candidate_hash: u64, parent_hash: u64) -> bool {
@@ -296,6 +324,8 @@ pub(crate) struct RunOptions<'a> {
     pub(crate) leg_budget: Option<LegBudget>,
     /// Counts every evaluation of the run and enforces `--eval-budget` when one is set.
     pub(crate) eval_meter: Arc<EvalMeter>,
+    /// Keeps what the run has spent on disk while its sessions are still running.
+    pub(crate) usage: &'a UsageLog,
     /// The archive / merge / verifier rules.
     pub(crate) swarm: SwarmRules,
     /// `--rules-cmd CMD`: shell command that must exit `0` on a candidate before it is promoted.
@@ -466,8 +496,8 @@ pub(crate) fn run_research_loop(
 
     let mut worker_errors: Vec<Error> = Vec::new();
     let resumed = round::resume(opts, plan, &pool, live_budget.as_ref(), &log_lock);
-    if let Err(err) = resumed {
-        worker_errors.push(err);
+    if !matches!(resumed, Ok(true)) {
+        worker_errors.extend(resumed.err());
     } else if opts.fork_parallel.is_some() {
         let result = run_fork_rounds(opts, plan, &pool, live_budget.as_ref(), &log_lock);
         worker_errors.extend(result.err());
@@ -505,7 +535,9 @@ pub(crate) fn run_research_loop(
         *state = guard.state.clone();
     }
     state.evals_used = opts.eval_meter.used();
+    usage::add_missing(opts.state_dir, state)?;
     write_json_atomic(&opts.state_dir.join("state.json"), state)?;
+    usage::finish(opts.state_dir)?;
 
     if let Some(first_err) = worker_errors.into_iter().next() {
         return Err(first_err);
@@ -1294,16 +1326,15 @@ fn leg_host_eval_reserve(opts: &RunOptions<'_>) -> u64 {
     1 + opts.paired_gate.map_or(0, |gate| 2 * u64::from(gate.reads))
 }
 
-/// Spends `count` evaluations for `assignment`'s leg: from its reservation while that lasts,
-/// otherwise from whatever part of the run budget is free.
-fn take_leg_evals(opts: &RunOptions<'_>, assignment: &LegAssignment, count: u64) -> bool {
+/// Sets `count` evaluations aside for `assignment`'s leg: from its reservation while that lasts,
+/// otherwise from whatever part of the run budget is free. The caller spends or releases them.
+fn hold_leg_evals(opts: &RunOptions<'_>, assignment: &LegAssignment, count: u64) -> bool {
     let held = assignment.eval_reserve.get();
     if held >= count {
-        opts.eval_meter.take_reserved(count);
         assignment.eval_reserve.set(held - count);
         true
     } else {
-        opts.eval_meter.take_free(count)
+        opts.eval_meter.reserve(count, 0)
     }
 }
 
@@ -1492,7 +1523,7 @@ fn verify_and_promote_inflight_candidates(
             };
             let gate_evals = 2 * u64::from(gate.reads);
             let decision = match snapshot {
-                Some((_, parent_score)) if opts.eval_meter.take_free(gate_evals) => {
+                Some((_, parent_score)) if opts.eval_meter.reserve(gate_evals, 0) => {
                     run_paired_gate(
                         opts,
                         plan,
@@ -1500,11 +1531,12 @@ fn verify_and_promote_inflight_candidates(
                         &GateSubject {
                             leg: cand.inflight_leg,
                             island: u32::try_from(cand.owner_slot + 1).unwrap_or(u32::MAX),
+                            slot_idx: requester_slot,
                             stage: "inflight",
                             parent: "global",
                             parent_recorded_score: parent_score,
                             candidate_screen_score: verified.score,
-                            prepaid_evals: gate_evals,
+                            held_evals: gate_evals,
                         },
                         &parent_stage,
                         &cand.stage_dir,
@@ -1513,18 +1545,15 @@ fn verify_and_promote_inflight_candidates(
                 }
                 _ => GateDecision::NOT_RUN,
             };
-            let (passed, verifier_cost) = (decision.passed, decision.verifier_cost);
+            let passed = decision.passed;
             drop(remove_tree_force(&parent_stage));
+            let verifier_cost = opts.usage.settle(requester_slot);
             if !verifier_cost.is_zero() || (!passed && decision.conclusive) {
                 let mut guard = lock
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 // The verifier ran on behalf of the leg that asked for this early promotion.
-                guard.state.total_spent_usd =
-                    guard.state.total_spent_usd.saturating_add(verifier_cost);
-                if let Some(isl) = guard.state.islands.get_mut(requester_slot) {
-                    isl.spent_usd = isl.spent_usd.saturating_add(verifier_cost);
-                }
+                guard.state.add_spend(requester_slot, verifier_cost);
                 if let (false, true, Some((parent_hash, _))) =
                     (passed, decision.conclusive, snapshot)
                 {
@@ -1782,6 +1811,7 @@ fn execute_assigned_leg(
                 thinking: opts.referee_thinking,
                 extra_nc_args: opts.extra_nc_args,
                 tag_id: u64::from(assignment.leg_number),
+                spending: (opts.usage, assignment.island_idx),
             });
             (Some(tier), Some(tgt), cost)
         }
@@ -1796,7 +1826,7 @@ fn execute_assigned_leg(
                 target_hint,
                 model_label: chosen_model.unwrap_or("default").to_owned(),
                 turns: 0,
-                total_leg_spent: hint_cost,
+                total_leg_spent: opts.usage.settle(assignment.island_idx),
                 stop_reason: "budget_reached".to_owned(),
                 referee_checks: Vec::new(),
                 verified_best: None,
@@ -1814,7 +1844,7 @@ fn execute_assigned_leg(
             target_hint,
             model_label: chosen_model.unwrap_or("default").to_owned(),
             turns: 0,
-            total_leg_spent: hint_cost,
+            total_leg_spent: opts.usage.settle(assignment.island_idx),
             stop_reason: "budget_reached".to_owned(),
             referee_checks: Vec::new(),
             verified_best: None,
@@ -1893,26 +1923,24 @@ fn execute_assigned_leg(
             assignment.leg_number
         );
     }
-    let done = exec_res.map(
-        |(worker_and_ref_spent, stop_reason, referee_checks, turns)| ExecutedLeg {
-            hint_tier,
-            target_hint,
-            model_label: chosen_model.unwrap_or("default").to_owned(),
-            turns,
-            total_leg_spent: hint_cost.saturating_add(worker_and_ref_spent),
-            stop_reason,
-            referee_checks,
-            verified_best: None,
-            kit_files: staged
-                .kit_files
-                .as_ref()
-                .map(|files| u32::try_from(files.len()).unwrap_or(u32::MAX)),
-            worker_evals: (opts.leg_budget.is_some() || opts.eval_meter.cap().is_some())
-                .then(|| u32::try_from(staged.eval_control.worker_evals()).unwrap_or(u32::MAX)),
-            merge_parent: staged.merge_parent.clone(),
-            kept_context: staged.kept_context,
-        },
-    );
+    let done = exec_res.map(|(stop_reason, referee_checks, turns)| ExecutedLeg {
+        hint_tier,
+        target_hint,
+        model_label: chosen_model.unwrap_or("default").to_owned(),
+        turns,
+        total_leg_spent: opts.usage.settle(assignment.island_idx),
+        stop_reason,
+        referee_checks,
+        verified_best: None,
+        kit_files: staged
+            .kit_files
+            .as_ref()
+            .map(|files| u32::try_from(files.len()).unwrap_or(u32::MAX)),
+        worker_evals: (opts.leg_budget.is_some() || opts.eval_meter.cap().is_some())
+            .then(|| u32::try_from(staged.eval_control.worker_evals()).unwrap_or(u32::MAX)),
+        merge_parent: staged.merge_parent.clone(),
+        kept_context: staged.kept_context,
+    });
     if let Ok(done) = &done {
         on_worker_done(done);
     }
@@ -2071,7 +2099,6 @@ fn complete_assigned_leg(
     }
 
     let mut gate_verdicts: Vec<GateVerdict> = Vec::new();
-    let mut verifier_spent = NanoUsd::ZERO;
     if let (Some(gate), Ok(executed), true) = (opts.paired_gate, leg_res.as_ref(), rules_ok)
         && let Some((score, winner_dir, winner_hash)) = executed.verified_best.as_ref()
     {
@@ -2112,7 +2139,7 @@ fn complete_assigned_leg(
             let snapshot_ok = snapshot_keep_files(&parent.dir, &parent_stage, plan).is_ok();
             drop(guard);
             let gate_evals = 2 * u64::from(gate.reads);
-            let decision = if snapshot_ok && take_leg_evals(opts, assignment, gate_evals) {
+            let decision = if snapshot_ok && hold_leg_evals(opts, assignment, gate_evals) {
                 run_paired_gate(
                     opts,
                     plan,
@@ -2120,11 +2147,12 @@ fn complete_assigned_leg(
                     &GateSubject {
                         leg: assignment.leg_number,
                         island: u32::try_from(assignment.island_idx + 1).unwrap_or(u32::MAX),
+                        slot_idx: assignment.island_idx,
                         stage: "leg_end",
                         parent: parent.kind,
                         parent_recorded_score: parent.recorded_score,
                         candidate_screen_score: *score,
-                        prepaid_evals: gate_evals,
+                        held_evals: gate_evals,
                     },
                     &parent_stage,
                     winner_dir,
@@ -2133,7 +2161,6 @@ fn complete_assigned_leg(
             } else {
                 GateDecision::NOT_RUN
             };
-            verifier_spent = verifier_spent.saturating_add(decision.verifier_cost);
             drop(remove_tree_force(&parent_stage));
             gate_verdicts.push(GateVerdict {
                 parent_hash: parent.hash,
@@ -2161,14 +2188,19 @@ fn complete_assigned_leg(
     guard.inflight_workers = guard.inflight_workers.saturating_sub(1);
 
     let host_cp_dir = leg_checkpoint_root(opts.state_dir, assignment.leg_number);
+    // The verifier's calls, and everything a failed worker spent.
+    let unsettled = opts.usage.settle(assignment.island_idx);
     let executed = match leg_res {
         Ok(mut done) => {
-            done.total_leg_spent = done.total_leg_spent.saturating_add(verifier_spent);
+            done.total_leg_spent = done.total_leg_spent.saturating_add(unsettled);
             done
         }
         Err(err) => {
+            guard
+                .state
+                .add_unfinished_spend(assignment.island_idx, unsettled);
             if let Some(lb) = live_budget {
-                lb.clear_slot(assignment.island_idx);
+                lb.commit_slot(assignment.island_idx, guard.state.total_spent_usd);
             }
             guard.legs_launched = guard.legs_launched.saturating_sub(1);
             drop(guard);
@@ -2177,19 +2209,15 @@ fn complete_assigned_leg(
         }
     };
 
-    guard.state.total_spent_usd = guard
+    guard
         .state
-        .total_spent_usd
-        .saturating_add(executed.total_leg_spent);
+        .add_spend(assignment.island_idx, executed.total_leg_spent);
     if let Some(lb) = live_budget {
         lb.commit_slot(assignment.island_idx, guard.state.total_spent_usd);
     }
 
     let slot_idx = assignment.island_idx;
     let island_id = guard.state.islands[slot_idx].island;
-    guard.state.islands[slot_idx].spent_usd = guard.state.islands[slot_idx]
-        .spent_usd
-        .saturating_add(executed.total_leg_spent);
     guard.state.islands[slot_idx].legs_completed = guard.state.islands[slot_idx]
         .legs_completed
         .saturating_add(1);
@@ -2404,7 +2432,6 @@ fn promoted_score(verdicts: &[GateVerdict], parent_hash: u64, single_read: f64) 
 #[derive(Clone, Copy)]
 struct GateDecision {
     passed: bool,
-    verifier_cost: NanoUsd,
     conclusive: bool,
     candidate_mean: Option<f64>,
 }
@@ -2413,7 +2440,6 @@ impl GateDecision {
     /// The gate could not run at all (no snapshot, or no evaluations left to pay for it).
     const NOT_RUN: Self = Self {
         passed: false,
-        verifier_cost: NanoUsd::ZERO,
         conclusive: false,
         candidate_mean: None,
     };
@@ -2429,13 +2455,15 @@ struct GateParent {
 struct GateSubject {
     leg: u32,
     island: u32,
+    /// The slot that pays for the verifier.
+    slot_idx: usize,
     stage: &'static str,
     parent: &'static str,
     parent_recorded_score: f64,
     candidate_screen_score: f64,
-    /// Evaluations the caller already took from the run budget for this gate (`2 * reads`);
-    /// whatever the reads do not use is refunded.
-    prepaid_evals: u64,
+    /// Evaluations the caller set aside for this gate (`2 * reads`); whatever the reads do not use
+    /// is released.
+    held_evals: u64,
 }
 
 /// `true` when no gate is configured, or when a passing verdict exists for exactly the incumbent
@@ -2500,8 +2528,7 @@ fn snapshot_keep_files(source: &Path, dest: &Path, plan: &Plan) -> Result<()> {
 
 /// Runs the paired reads for one candidate against one incumbent snapshot and, with `--verifier`,
 /// the adversarial verifier on a candidate whose reads passed. Appends the decision to
-/// `history.jsonl`, logs it, and returns whether the candidate may be promoted together with
-/// what the verifier call cost.
+/// `history.jsonl`, logs it, and returns whether the candidate may be promoted.
 fn run_paired_gate(
     opts: &RunOptions<'_>,
     plan: &Plan,
@@ -2525,10 +2552,11 @@ fn run_paired_gate(
         timeout_secs: plan.eval_timeout_secs,
         direction: plan.direction,
         reads: gate.reads,
+        meter: &opts.eval_meter,
     });
     drop(remove_tree_force(&scratch));
     opts.eval_meter
-        .refund(subject.prepaid_evals.saturating_sub(outcome.evals_run));
+        .release(subject.held_evals.saturating_sub(outcome.evals_run));
     let mean_gain_pct = outcome.mean_gain_pct();
     let candidate_mean = mean_gain_pct.map(|_| {
         let sum: f64 = outcome.pairs.iter().map(|pair| pair.candidate).sum();
@@ -2538,6 +2566,7 @@ fn run_paired_gate(
     let verifier = (opts.swarm.verifier && reads_passed).then(|| {
         run_verifier(&VerifierRequest {
             meter: &opts.eval_meter,
+            spending: (opts.usage, subject.slot_idx),
             base: &opts.state_dir.join("base"),
             nc_bin: opts.nc_bin,
             scratch_parent: &opts.state_dir.join("scratch"),
@@ -2554,9 +2583,6 @@ fn run_paired_gate(
             tag: &format!("{:04}-{}-{}", subject.leg, subject.stage, subject.parent),
         })
     });
-    let verifier_cost = verifier
-        .as_ref()
-        .map_or(NanoUsd::ZERO, |verdict| verdict.cost_usd);
     let passed = reads_passed && verifier.as_ref().is_none_or(VerifierOutcome::keeps);
     let event = PairedGateEvent {
         event: "paired_gate".to_owned(),
@@ -2611,7 +2637,6 @@ fn run_paired_gate(
     GateDecision {
         passed,
         candidate_mean,
-        verifier_cost,
         // A refusal is worth remembering only when it is a judgement on the candidate: all reads
         // came back, and the verifier (if asked) answered rather than failed.
         conclusive: event.mean_gain_pct.is_some()
@@ -2942,7 +2967,7 @@ fn execute_single_leg_turn(
     hint_cost: NanoUsd,
     live_budget: Option<&LivePoolBudget>,
     log_lock: &Arc<Mutex<()>>,
-) -> Result<(NanoUsd, String, Vec<RefereeCheckRecord>, u32)> {
+) -> Result<(String, Vec<RefereeCheckRecord>, u32)> {
     let log_path = opts
         .state_dir
         .join("logs")
@@ -2965,6 +2990,7 @@ fn execute_single_leg_turn(
         consecutive_stalls: ctx.consecutive_stalls,
         wall_interval_secs: opts.referee_wall_interval_secs,
         threshold: ctx.plateau_threshold,
+        spending: (opts.usage, ctx.slot_idx),
         leg_started,
         turn_time_offset_secs: 0.0,
         prior_steps: Vec::new(),
@@ -3081,6 +3107,7 @@ fn execute_single_leg_turn(
             prior_cost: cumulative_worker_spent,
             cost_cap: Some(ctx.leg_cap),
             pool_budget: pool_watch,
+            spending: Some((opts.usage, ctx.slot_idx)),
             timeout_secs: remaining_timeout_secs,
             event_log_path: Some(&log_path),
             referee_hook: hook_opt,
@@ -3216,9 +3243,7 @@ fn execute_single_leg_turn(
         );
     };
 
-    let total_spent = cumulative_worker_spent.saturating_add(ref_state.referee_spent);
     Ok((
-        total_spent,
         stop_reason.to_owned(),
         ref_state.checks,
         turns_executed.max(1),
@@ -3304,13 +3329,14 @@ fn harvest_leg_candidates(
         // The first source is paid from the leg's reservation; a second one (an edit the worker
         // never evaluated) is verified only if the run budget still has a free evaluation.
         let paid = if idx == 0 {
-            take_leg_evals(opts, assignment, 1)
+            hold_leg_evals(opts, assignment, 1)
         } else {
-            opts.eval_meter.take_free(1)
+            opts.eval_meter.reserve(1, 0)
         };
         if !paid {
             continue;
         }
+        opts.eval_meter.take_reserved(1);
         let Ok(eval) = evaluate_clean(
             &base_dir,
             candidate_dir,

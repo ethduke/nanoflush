@@ -22,6 +22,7 @@ use crate::{
     },
     settings::ForkSettings,
     setup::{SetupOptions, initialize_research_plan, load_plan},
+    usage::{self, UsageLog},
     workspace::write_json_atomic,
 };
 
@@ -701,6 +702,7 @@ fn execute_legs(
         return Err(Error::Usage("--leg-timeout must be >= 1".to_owned()));
     }
     let settings = resolve_fork_settings(parsed, state_dir, state, err_out)?;
+    recover_usage(state_dir, state, err_out)?;
     if !settings.is_upstream() {
         writeln!(err_out, "nanoflush: rules · {}", settings.describe())
             .map_err(|err| Error::io("write rules summary", Path::new("stderr"), err))?;
@@ -735,7 +737,12 @@ fn execute_legs(
         }
         leg_timeout_secs = minutes_to_whole_secs(minutes);
     }
-    let eval_meter = std::sync::Arc::new(EvalMeter::new(settings.eval_budget, state.evals_used));
+    let usage = std::sync::Arc::new(UsageLog::start(state_dir, state));
+    let eval_meter = std::sync::Arc::new(EvalMeter::logged(
+        settings.eval_budget,
+        state.evals_used,
+        std::sync::Arc::clone(&usage),
+    ));
     let paired_gate = settings.paired_reads.map(|reads| PairedGate {
         reads,
         bar_pct: settings.promote_bar_pct.unwrap_or(0.0),
@@ -782,6 +789,7 @@ fn execute_legs(
             no_hint: settings.no_hint,
             leg_budget,
             eval_meter,
+            usage: &usage,
             swarm: SwarmRules {
                 archive: settings.archive,
                 rc2: settings.rc2,
@@ -795,6 +803,25 @@ fn execute_legs(
         state,
         err_out,
     )
+}
+
+/// Counts what a killed run had spent since it last wrote `state.json`.
+fn recover_usage(state_dir: &Path, state: &mut RunState, err_out: &mut dyn Write) -> Result<()> {
+    let found = usage::recover(state_dir, state)?;
+    if found == usage::Recovered::default() {
+        return Ok(());
+    }
+    let unpriced = match found.unpriced_calls {
+        0 => String::new(),
+        count => format!(" · {count} model call(s) cut off before their cost was known"),
+    };
+    writeln!(
+        err_out,
+        "nanoflush: the last run was cut short · also counting its {} evaluation(s) and {}{unpriced}",
+        found.evals,
+        found.spent.display_cents(),
+    )
+    .map_err(|err| Error::io("write usage notice", Path::new("stderr"), err))
 }
 
 fn check_fork_mode(
@@ -1063,7 +1090,8 @@ fn cmd_status(parsed: &ParsedArgs, out: &mut dyn Write) -> Result<()> {
     }
     let (_workspace, state_dir) = resolve_paths(parsed)?;
     let plan = load_plan(&state_dir)?;
-    let state = load_or_init_state(&state_dir, plan.baseline_score, NanoUsd::ZERO)?;
+    let mut state = load_or_init_state(&state_dir, plan.baseline_score, NanoUsd::ZERO)?;
+    usage::add_unsettled(&state_dir, &mut state)?;
     let next_idx = u32::try_from(state.completed_legs.len()).unwrap_or(u32::MAX);
     let next_target_policy = match plan.select_target(next_idx, state.incumbent_score) {
         TargetChoice::Unhinted => json!("unhinted"),
@@ -1085,6 +1113,8 @@ fn cmd_status(parsed: &ParsedArgs, out: &mut dyn Write) -> Result<()> {
         "leg_safety_budget_usd": plan.leg_budget_usd,
         "total_budget_usd": plan.total_budget_usd,
         "total_spent_usd": state.total_spent_usd,
+        "unfinished_spend_usd": state.unfinished_spend_usd,
+        "unpriced_calls": state.unpriced_calls,
         "evals_used": state.evals_used,
         "fork_settings": state.fork_settings,
         "noise": state.noise,

@@ -20,6 +20,7 @@ use crate::{
     cost::NanoUsd,
     error::{Error, Result},
     plan::{Direction, format_score},
+    usage::UsageLog,
     workspace::{
         copy_clean_tree, make_tree_owner_writable, overlay_keep_files, remove_tree_force,
         set_readonly_file, validate_keep_path, write_json_atomic,
@@ -193,6 +194,8 @@ pub(crate) struct PairedEvalRequest<'a> {
     pub(crate) timeout_secs: u64,
     pub(crate) direction: Direction,
     pub(crate) reads: u32,
+    /// Holds a reservation for `2 * reads`; each read is spent out of it as it starts.
+    pub(crate) meter: &'a EvalMeter,
 }
 
 #[derive(Clone, Debug)]
@@ -224,6 +227,7 @@ pub(crate) fn evaluate_paired(req: &PairedEvalRequest<'_>) -> PairedOutcome {
     let evals_run = std::cell::Cell::new(0_u64);
     let read = |source: &Path| {
         evals_run.set(evals_run.get() + 1);
+        req.meter.take_reserved(1);
         evaluate_clean(
             req.base_snapshot,
             source,
@@ -657,9 +661,13 @@ pub(crate) const EVAL_STOP_RUN: u8 = 2;
 /// verification, paired-gate reads and `--seed-dir` verification. Each leg holds a small
 /// reservation for the host-side reads it will need at its end, so workers cannot spend the
 /// evaluations that verify and gate their own result.
+///
+/// An evaluation is on disk before the caller may start it, so a kill cannot hand it back. A
+/// reservation is not: nothing was spent, and it ends with the process that held it.
 #[derive(Debug)]
 pub(crate) struct EvalMeter {
     cap: Option<u64>,
+    log: Option<Arc<UsageLog>>,
     inner: Mutex<EvalMeterInner>,
 }
 
@@ -673,10 +681,25 @@ impl EvalMeter {
     pub(crate) const fn new(cap: Option<u64>, already_used: u64) -> Self {
         Self {
             cap,
+            log: None,
             inner: Mutex::new(EvalMeterInner {
                 used: already_used,
                 reserved: 0,
             }),
+        }
+    }
+
+    pub(crate) fn logged(cap: Option<u64>, already_used: u64, log: Arc<UsageLog>) -> Self {
+        Self {
+            log: Some(log),
+            ..Self::new(cap, already_used)
+        }
+    }
+
+    fn spend(&self, inner: &mut EvalMeterInner, count: u64) {
+        inner.used = inner.used.saturating_add(count);
+        if let Some(log) = &self.log {
+            log.record_evals(inner.used);
         }
     }
 
@@ -705,7 +728,7 @@ impl EvalMeter {
                 <= cap
         });
         if fits {
-            inner.used = inner.used.saturating_add(count);
+            self.spend(&mut inner, count);
         }
         fits
     }
@@ -731,19 +754,13 @@ impl EvalMeter {
     pub(crate) fn take_reserved(&self, count: u64) {
         let mut inner = self.lock();
         inner.reserved = inner.reserved.saturating_sub(count);
-        inner.used = inner.used.saturating_add(count);
+        self.spend(&mut inner, count);
     }
 
     /// Returns the unspent part of a reservation to the budget.
     pub(crate) fn release(&self, count: u64) {
         let mut inner = self.lock();
         inner.reserved = inner.reserved.saturating_sub(count);
-    }
-
-    /// Gives back evaluations that were taken but never run.
-    pub(crate) fn refund(&self, count: u64) {
-        let mut inner = self.lock();
-        inner.used = inner.used.saturating_sub(count);
     }
 }
 

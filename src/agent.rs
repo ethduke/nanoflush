@@ -22,6 +22,7 @@ use crate::{
         RefereeEvalParams, evaluate_two_gate_referee, min_context_tokens_before_referee,
     },
     setup::load_plan,
+    usage::UsageLog,
     workspace::IsolatedAgentHome,
 };
 
@@ -68,6 +69,7 @@ pub(crate) struct LiveRefereeState<'a> {
     pub(crate) context_window_override: Option<u64>,
     pub(crate) consecutive_stalls: u32,
     pub(crate) wall_interval_secs: u64,
+    pub(crate) spending: (&'a UsageLog, usize),
     pub(crate) threshold: u8,
     pub(crate) leg_started: Instant,
     pub(crate) turn_time_offset_secs: f64,
@@ -152,10 +154,6 @@ impl LivePoolBudget {
             .saturating_add(inflight)
     }
 
-    pub(crate) fn clear_slot(&self, slot_idx: usize) {
-        self.set_slot_inflight(slot_idx, 0);
-    }
-
     pub(crate) fn commit_slot(&self, slot_idx: usize, new_total_committed: NanoUsd) {
         self.set_slot_inflight(slot_idx, 0);
         self.committed_nano
@@ -199,6 +197,8 @@ pub(crate) struct AgentTurnRequest<'a, 'h, 'r> {
     pub(crate) prior_cost: NanoUsd,
     pub(crate) cost_cap: Option<NanoUsd>,
     pub(crate) pool_budget: Option<PoolBudgetWatch<'a>>,
+    /// Where the turn's cost is recorded while it runs, and the worker slot it runs for.
+    pub(crate) spending: Option<(&'a UsageLog, usize)>,
     pub(crate) timeout_secs: u64,
     pub(crate) event_log_path: Option<&'a Path>,
     pub(crate) referee_hook: Option<&'h mut LiveRefereeState<'r>>,
@@ -312,8 +312,12 @@ pub(crate) fn run_agent_turn(req: &mut AgentTurnRequest<'_, '_, '_>) -> Result<A
         }
     });
     let mut log_file = open_optional_log(req.event_log_path)?;
+    let spending = req.spending.map(|(log, slot)| (log, log.open_turn(slot)));
     let (stop_reason, telemetry, exit_code) =
-        pump_events(&mut child, &rx, req, started, log_file.as_mut())?;
+        pump_events(&mut child, &rx, req, started, log_file.as_mut(), spending)?;
+    if let Some((log, turn)) = spending {
+        log.record_turn(turn, telemetry.cost(), false);
+    }
     drop(rx);
     thread::sleep(Duration::from_millis(STDERR_DRAIN_WAIT_MS));
     let stderr_tail = {
@@ -438,6 +442,7 @@ fn pump_events(
     req: &mut AgentTurnRequest<'_, '_, '_>,
     started: Instant,
     mut log_file: Option<&mut std::fs::File>,
+    spending: Option<(&UsageLog, usize)>,
 ) -> Result<(StopReason, TurnTelemetry, Option<i32>)> {
     let mut telemetry = TurnTelemetry::new();
     let deadline = Duration::from_secs(req.timeout_secs);
@@ -454,6 +459,9 @@ fn pump_events(
                     telemetry.observe_json_line(line);
                 } else {
                     telemetry.observe_interrupted_turn_line(line);
+                }
+                if let Some((log, turn)) = spending {
+                    log.record_turn(turn, telemetry.cost(), telemetry.is_calling());
                 }
                 if exceeded_cost_cap(req, &telemetry) {
                     terminate_process_group(child);
@@ -622,6 +630,7 @@ impl LiveRefereeState<'_> {
             live_context_tokens: live_ctx,
             elapsed_secs,
             threshold: self.threshold,
+            spending: self.spending,
         });
         self.last_check_time = Instant::now();
         self.referee_spent = self.referee_spent.saturating_add(record.check_cost_usd);

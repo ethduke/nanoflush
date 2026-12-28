@@ -34,6 +34,7 @@ pub mod referee;
 pub(crate) mod runner;
 pub mod settings;
 pub(crate) mod setup;
+mod usage;
 pub mod verifier;
 pub mod workspace;
 

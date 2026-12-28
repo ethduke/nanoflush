@@ -13,6 +13,7 @@ use crate::{
     eval::{EvalMeter, PairedRead, evaluate_clean},
     plan::{Plan, format_score},
     referee::{DEFAULT_REFEREE_THINKING, extract_json_object},
+    usage::UsageLog,
     workspace::{remove_tree_force, stage_isolated_agent_home},
 };
 
@@ -55,6 +56,7 @@ impl VerifierOutcome {
 
 pub(crate) struct VerifierRequest<'a> {
     pub(crate) meter: &'a EvalMeter,
+    pub(crate) spending: (&'a UsageLog, usize),
     pub(crate) base: &'a Path,
     pub(crate) nc_bin: &'a Path,
     pub(crate) scratch_parent: &'a Path,
@@ -194,6 +196,7 @@ fn run_verifier_once(req: &VerifierRequest<'_>, prompt: &str) -> VerifierAttempt
         prior_cost: NanoUsd::ZERO,
         cost_cap: None,
         pool_budget: None,
+        spending: Some(req.spending),
         timeout_secs: VERIFIER_TIMEOUT_SECS,
         event_log_path: None,
         referee_hook: None,

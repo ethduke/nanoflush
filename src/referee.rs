@@ -7,6 +7,7 @@ use crate::{
     cost::{NanoUsd, StepDigest, sanitize_snippet},
     eval::{LoggedEvalEvent, read_eval_events},
     plan::{Direction, HintTier, Plan, format_score},
+    usage::UsageLog,
     workspace::{remove_tree_force, stage_isolated_agent_home},
 };
 
@@ -88,6 +89,7 @@ pub(crate) struct RefereeEvalParams<'a> {
     pub(crate) live_context_tokens: u64,
     pub(crate) elapsed_secs: f64,
     pub(crate) threshold: u8,
+    pub(crate) spending: (&'a UsageLog, usize),
 }
 
 pub(crate) fn evaluate_two_gate_referee(
@@ -127,6 +129,7 @@ pub(crate) fn evaluate_two_gate_referee(
         prior_cost: NanoUsd::ZERO,
         cost_cap: None,
         pool_budget: None,
+        spending: Some(params.spending),
         timeout_secs: REFEREE_TIMEOUT_SECS,
         event_log_path: None,
         referee_hook: None,
@@ -435,6 +438,7 @@ pub(crate) struct StretchHintRequest<'a> {
     pub(crate) thinking: Option<&'a str>,
     pub(crate) extra_nc_args: &'a [String],
     pub(crate) tag_id: u64,
+    pub(crate) spending: (&'a UsageLog, usize),
 }
 
 /// Runs the stateless problem-generic stretch-hint prompt conditioned on `req.tier` so parallel
@@ -466,6 +470,7 @@ pub(crate) fn generate_dynamic_stretch_target(req: &StretchHintRequest<'_>) -> (
         prior_cost: NanoUsd::ZERO,
         cost_cap: None,
         pool_budget: None,
+        spending: Some(req.spending),
         timeout_secs: HINT_TIMEOUT_SECS,
         event_log_path: None,
         referee_hook: None,

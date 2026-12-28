@@ -13,6 +13,7 @@ use crate::{
     eval::{evaluate_clean, set_executable},
     plan::{Direction, Plan},
     referee::extract_json_object,
+    usage::USAGE_FILE,
     workspace::{
         copy_clean_tree, overlay_keep_files, remove_tree_force, stage_isolated_agent_home,
         validate_keep_path, write_json_atomic,
@@ -117,6 +118,7 @@ pub(crate) fn initialize_research_plan(
         prior_cost: NanoUsd::ZERO,
         cost_cap: opts.setup_budget_cap,
         pool_budget: None,
+        spending: None,
         timeout_secs: SETUP_TIMEOUT_SECS,
         event_log_path: Some(&log_path),
         referee_hook: None,
@@ -318,7 +320,7 @@ fn persist_initialized_state(
 ) -> Result<()> {
     // First: with --reinit these describe the files that are replaced below, and a run without a
     // plan is set up again from the start.
-    for old in ["plan.json", "state.json", "best.next"] {
+    for old in ["plan.json", "state.json", USAGE_FILE, "best.next"] {
         remove_tree_force(&state_dir.join(old))?;
     }
     remove_tree_force(&state_dir.join("islands"))?;

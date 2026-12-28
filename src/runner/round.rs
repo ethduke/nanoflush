@@ -22,7 +22,8 @@ use serde::{Deserialize, Serialize};
 use super::{
     ExecutedLeg, LegAssignment, LegBudget, RunOptions, SharedPool, complete_assigned_leg,
     effective_min_new_leg_nano, execute_branch, harvest_leg_candidates, leg_checkpoint_root,
-    leg_host_eval_reserve, leg_scratch_dir, live_total_budget_cap, log_line, unit_pad,
+    leg_host_eval_reserve, leg_scratch_dir, live_total_budget_cap, log_line,
+    read_leg_checkpoint_score, unit_pad,
 };
 use crate::{
     agent::LivePoolBudget,
@@ -93,6 +94,18 @@ impl OpenRound {
         if let Some(branch) = self.branches.iter_mut().find(|b| b.leg.leg_number == leg) {
             branch.progress = progress;
         }
+    }
+
+    /// What the sessions saved for this island have cost. It joins the totals when they settle.
+    pub(crate) fn saved_spend(&self, island_idx: usize) -> NanoUsd {
+        self.branches
+            .iter()
+            .filter(|branch| branch.leg.island_idx == island_idx)
+            .filter_map(|branch| match &branch.progress {
+                Progress::Unverified(done) | Progress::Finished(done) => Some(done.total_leg_spent),
+                Progress::Unfinished | Progress::Settled => None,
+            })
+            .fold(NanoUsd::ZERO, NanoUsd::saturating_add)
     }
 
     fn started_under(&self, now: Option<&ForkSettings>) -> bool {
@@ -195,13 +208,16 @@ pub(super) fn close(opts: &RunOptions<'_>, pool: &Pool) -> Result<f64> {
 /// The unfinished branches run again only if they still can start as their siblings did: from the
 /// same best file and under the same rules. Otherwise, and when a budget cannot pay for them, the
 /// round closes with the branches it has.
+///
+/// Returns `false` when the run has to stop here: a kill used up the evaluations that a better
+/// candidate still needs. The round stays open, and a higher `--eval-budget` finishes it.
 pub(super) fn resume(
     opts: &RunOptions<'_>,
     plan: &Plan,
     pool: &Pool,
     live_budget: Option<&Arc<LivePoolBudget>>,
     log_lock: &Arc<Mutex<()>>,
-) -> Result<()> {
+) -> Result<bool> {
     let mut finished: Vec<FinishedBranch> = Vec::new();
     let mut unverified = Vec::new();
     let mut again = VecDeque::new();
@@ -209,7 +225,7 @@ pub(super) fn resume(
     let (round, solo, seed) = {
         let mut guard = lock(pool);
         let Some(mut open) = guard.state.open_round.take() else {
-            return Ok(());
+            return Ok(true);
         };
         let same_mode = if open.round.is_some() {
             opts.fork_parallel.is_some()
@@ -231,6 +247,21 @@ pub(super) fn resume(
             let leg = restored(opts, &branch.leg);
             if opts.eval_meter.reserve(reads, 0) {
                 leg.eval_reserve.set(reads);
+            } else if best_known_score(opts, leg.leg_number, done)
+                .is_some_and(|score| plan.direction.is_better(score, guard.state.incumbent_score))
+            {
+                log_line(
+                    log_lock,
+                    &format!(
+                        "stopped · leg {:02} has a better candidate, but the evaluation budget \
+                         cannot pay for the {reads} read(s) it still needs. It is kept: \
+                         to finish it, start again with a higher --eval-budget, alone or with the \
+                         other rules and --change-rules",
+                        leg.leg_number
+                    ),
+                );
+                guard.state.open_round = Some(open);
+                return Ok(false);
             }
             paid = paid.saturating_add(done.total_leg_spent);
             if let Some(budget) = live_budget {
@@ -244,12 +275,27 @@ pub(super) fn resume(
             }
         }
         let left = live_total_budget_cap(opts, plan).map(|cap| cap.saturating_sub(paid));
+        // What the kill cost is gone. The branches that start again share the rest, and leave the
+        // solo session after them what it was promised.
+        let unfinished = open
+            .branches
+            .iter()
+            .filter(|branch| matches!(branch.progress, Progress::Unfinished))
+            .count();
+        let solo_shares = if open.round.is_some() && !open.solo {
+            opts.fork_solo.unwrap_or(0)
+        } else {
+            0
+        };
+        let shares = u64::try_from(unfinished)
+            .unwrap_or(1)
+            .saturating_add(u64::from(solo_shares));
         open.branches.retain_mut(|branch| {
             if !matches!(branch.progress, Progress::Unfinished) {
                 return true;
             }
             let mut leg = restored(opts, &branch.leg);
-            if !same_start || !admit(opts, plan, &mut guard, left, &mut leg) {
+            if !same_start || !admit(opts, plan, &mut guard, left, shares, &mut leg) {
                 dropped.push(leg.leg_number);
                 return false;
             }
@@ -305,7 +351,16 @@ pub(super) fn resume(
         drop(remove_tree_force(&leg_scratch_dir(opts, &leg)));
         finished.push((leg, Ok(done)));
     }
-    finish(opts, plan, pool, live_budget, log_lock, again, finished)
+    finish(opts, plan, pool, live_budget, log_lock, again, finished)?;
+    Ok(true)
+}
+
+/// The verified score of a saved leg's candidate, or else the one its worker saw.
+fn best_known_score(opts: &RunOptions<'_>, leg: u32, done: &ExecutedLeg) -> Option<f64> {
+    done.verified_best.as_ref().map_or_else(
+        || read_leg_checkpoint_score(&leg_checkpoint_root(opts.state_dir, leg)),
+        |best| Some(best.0),
+    )
 }
 
 /// The parts of an assignment that are not stored, because they belong to one process or to one
@@ -323,6 +378,7 @@ fn admit(
     plan: &Plan,
     pool: &mut SharedPool,
     left: Option<NanoUsd>,
+    shares: u64,
     leg: &mut LegAssignment,
 ) -> bool {
     if opts.max_legs.is_some_and(|max| pool.legs_launched >= max) {
@@ -334,7 +390,8 @@ fn admit(
         if left.is_zero() || left.nano() < least {
             return false;
         }
-        leg.reserved_cap = leg.reserved_cap.min(left);
+        let share = NanoUsd::from_nano(left.nano() / shares.max(1));
+        leg.reserved_cap = leg.reserved_cap.min(share);
     }
     let host_reserve = leg_host_eval_reserve(opts);
     if !opts.eval_meter.reserve(host_reserve, 1) {

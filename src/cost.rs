@@ -180,6 +180,7 @@ pub struct TurnTelemetry {
     session_id: Option<String>,
     observed_model: Option<String>,
     last_cache_ttl_1h: bool,
+    calling: bool,
     estimated_calls_cost: NanoUsd,
     reported_turn_cost: Option<NanoUsd>,
     /// Cost of an interrupted turn the agent finished before the one it was asked for.
@@ -208,6 +209,7 @@ impl TurnTelemetry {
             session_id: None,
             observed_model: None,
             last_cache_ttl_1h: false,
+            calling: false,
             estimated_calls_cost: NanoUsd::ZERO,
             reported_turn_cost: None,
             interrupted_turn_cost: NanoUsd::ZERO,
@@ -238,6 +240,11 @@ impl TurnTelemetry {
             None => self.estimated_calls_cost,
         };
         self.interrupted_turn_cost.saturating_add(this_turn)
+    }
+
+    /// Whether a model call has started and not come back.
+    pub const fn is_calling(&self) -> bool {
+        self.calling
     }
 
     pub const fn live_context_tokens(&self) -> u64 {
@@ -373,11 +380,14 @@ impl TurnTelemetry {
                 self.record_tool_result(payload);
             }
             "model.call.started" => {
+                self.calling = true;
                 self.flush_inflight_tool_spans();
                 self.last_cache_ttl_1h =
                     payload.get("cache_ttl").and_then(Value::as_str) == Some("1h");
             }
+            "model.call.failed" => self.calling = false,
             "model.call.completed" => {
+                self.calling = false;
                 self.flush_inflight_tool_spans();
                 let call_dur_ns = payload
                     .get("duration_ns")
@@ -586,6 +596,7 @@ impl TurnTelemetry {
     }
 
     fn observe_terminal(&mut self, kind: &str, payload: &Value) {
+        self.calling = false;
         self.flush_inflight_tool_spans();
         if !self.pending_delta.is_empty() {
             let delta = std::mem::take(&mut self.pending_delta);
