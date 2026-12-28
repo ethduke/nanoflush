@@ -87,7 +87,7 @@ Neither method starts parallel branches. Add `--fork 4` for synchronized rounds:
 - Each branch counts as one session for `--legs`. With `--fork 4 --legs 12`, the run has three rounds.
 - `--workers 1` runs the branches one at a time. By default, all of them run in parallel.
 - `--fork-solo 2` adds a solo phase after each round. One worker continues from the best file in a single session with twice the session limits. It counts as one session for `--legs`.
-- If the run is killed, start it again. Finished branches of the open round are kept, and only the others run again. A run with one worker also keeps a finished session. See [the limits](ROADMAP.md#what-survives-a-kill).
+- If the run is killed, start it again. Finished branches of the open round are kept, and only the others run again. A run with one worker also keeps a finished session. What the killed run spent still counts against `--eval-budget` and `--budget-usd`. See [the limits](ROADMAP.md#what-survives-a-kill).
 - `--fork-keep-context` turns the flush off. Every branch and solo session continues the files and conversation of the last winner. Branches then run one at a time.
 
 By default, both methods compare each candidate with the best file four times.

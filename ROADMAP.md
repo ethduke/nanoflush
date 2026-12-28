@@ -12,7 +12,7 @@ fork flag set, behaviour is upstream's.
 | Curated kit in every fresh branch | `--kit DIR` | `workspace.rs` `stage_readonly_kit`; `runner.rs` `stage_clean_leg`, `build_worker_prompt` |
 | Promotion only on a paired gain | `--paired-reads K`, `--promote-bar PERCENT` | `eval.rs` `evaluate_paired`; `runner.rs` `run_paired_gate`, `complete_assigned_leg`, `verify_and_promote_inflight_candidates` |
 | Fixed leg budgets instead of the referee | `--evals-per-leg N`, `--leg-minutes M` | `eval.rs` `LegEvalControl`; `agent.rs` `stop_flag`; `runner.rs` `execute_single_leg_turn`, `harvest_leg_candidates` |
-| One evaluation budget for the whole run | `--eval-budget N` | `eval.rs` `EvalMeter`; `runner.rs` `acquire_next_leg`, `take_leg_evals`, `leg_host_eval_reserve` |
+| One evaluation budget for the whole run | `--eval-budget N` | `eval.rs` `EvalMeter`; `runner.rs` `acquire_next_leg`, `hold_leg_evals`, `leg_host_eval_reserve` |
 | No numeric stretch target | `--no-hint` | `runner.rs` `execute_assigned_leg` |
 | Every candidate kept, by mechanism | `--archive` | `archive.rs`; `eval.rs` `execute_worker_eval_against_dirs`; `runner.rs` `stage_clean_leg`, `complete_assigned_leg` |
 | Merge legs | `--merge-every M` | `archive.rs` `pick_merge_parent`; `runner.rs` `execute_assigned_leg`, `build_merge_prompt_block`; `workspace.rs` `KitExtra` |
@@ -101,13 +101,29 @@ stays the single screen read. What is left:
 - **Promotions.** The new files are written to `best.next/`, then `state.json` records their
   fingerprint (`incumbent_files`), then they are copied to `best/` and the workspace. The next run
   finishes or drops an interrupted copy. `nanoflush eval --best` reads the right files either way.
-- `nanoflush status` lists the finished and unfinished legs of an open round.
+- **Budgets.** While a run goes on, `usage.json` holds what it has spent. An evaluation is written
+  there before the evaluator starts, and the cost of a model call as soon as nanocode reports it. The
+  next start adds what `state.json` lacks, so `--eval-budget` and `--budget-usd` also hold for a run
+  that is killed again and again, in every mode. RC2's repair read is a reservation: it is written
+  down when it is used, and a kill before that frees it.
+- `nanoflush status` lists the finished and unfinished legs of an open round, and counts everything
+  spent so far, running sessions included. `unfinished_spend_usd` is the part of `total_spent_usd` that
+  belongs to killed or failed sessions and is in no leg record.
 
 Known limits:
 
-- **What a killed branch used is not counted.** Its dollars are missing from `total_spent_usd`, and
-  its evaluations since the last save are missing from `evals_used`. A resumed run can exceed
-  `--budget-usd` and `--eval-budget` by that much.
+- **A model call that the kill cut off has no price.** nanocode announces a call when it starts and
+  gives the cost when it ends. `unpriced_calls` says how many are missing from `total_spent_usd`,
+  usually one per running worker and kill. A session stopped by its own time limit loses its last
+  call in the same way, and that is not listed.
+- **Dollars are as good as nanocode's events.** Without a reported cost the price is estimated from the
+  tokens. Failed calls carry no cost, and nanoflush does not read those of context compactions, so
+  a kill in the middle of a turn misses what they cost.
+- **An evaluation can be counted and not made** if the kill comes between the two.
+- **A kill costs budget.** A branch that runs again gets its full `--evals-per-leg`, but the run has less
+  left than one that was never killed, and can end with fewer legs. The dollars that are left are
+  shared among the branches that start again. If a better candidate still needs reads that the budget
+  no longer has, the run stops and keeps it for a start with a higher `--eval-budget`.
 - **`--legs` counts launches of one invocation.** Branches that run again count, kept ones do not.
   To repeat an exact total, pass what is left. If only the closing of a round is left, add a
   `--budget-usd` that is already spent.
@@ -117,9 +133,9 @@ Known limits:
   `--swarm-mode isolated`, a leg is lost if the kill comes before it is settled, also while its
   finished candidate is verified. The best file stays as it was, and the leg number is skipped in
   the ledger.
-- **The worker can outlive the runner** and keep spending until it stops by itself. A leg that runs
-  again gets a new folder, so the old worker cannot submit to it. With `--fork-keep-context` the
-  folder is always the same: stop the old worker before you resume.
+- **The worker can outlive the runner** and keep spending until it stops by itself, which nobody
+  counts. A leg that runs again gets a new folder, so the old worker cannot submit to it. With
+  `--fork-keep-context` the folder is always the same: stop the old worker before you resume.
 - **An archive verdict can be missing** if the kill comes between `state.json` and `archive.jsonl`.
   With `--archive`, a branch that runs again also sees what its siblings have tried.
 - **A process kill, not a power cut.** Nothing is flushed to disk with `fsync`.
