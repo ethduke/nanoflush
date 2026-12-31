@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, master, research/long-run-comparisons]
+    branches: [main, master]
   pull_request:
 
 permissions:

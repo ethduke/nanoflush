@@ -30,6 +30,7 @@ This historical comparison covers one task and ten trials per version.
 
 [Why the gap narrowed across 60 sessions](experiments/results/rc0-rc2-history/README.md)
 · [16-session refinement and the 2,139-cycle result](experiments/results/rc0-rc2-history/README.md#refining-one-verified-solution-for-16-sessions)
+· [Where forking and restarting fell short over 16 sessions](experiments/results/long-runs/README.md)
 
 ## The 10,616 → 2,734 cycle improvement from one architectural correction
 
