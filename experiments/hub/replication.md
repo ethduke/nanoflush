@@ -21,7 +21,7 @@ The [pilot](https://huggingface.co/datasets/ethduke/nanoflush-vliw) found a 58% 
 In 10 new trials per build, RC1 used 0.05% more cycles than NanoClimb and 7.02% more than RC0 at the median.
 RC1’s median usage estimate at API rates was 14.8% lower than NanoClimb’s.
 
-![Worker progress and final scores by API-equivalent usage](./comparison.png)
+![Worker progress and final scores by API-equivalent usage](../results/guarded10/comparison.png)
 
 ## Final programs
 
@@ -48,7 +48,7 @@ These results apply to one Very Long Instruction Word (VLIW) task.
 The exact sign test excludes ties. We applied the Holm correction to these two comparisons.
 Ten groups give limited evidence about how often each build will win.
 
-![All ten groups and the differences in cycle counts](./retention.png)
+![All ten groups and the differences in cycle counts](../results/guarded10/retention.png)
 
 ## Progress at the same usage
 
@@ -66,7 +66,7 @@ At this limit, RC1 had a lower median than NanoClimb but beat it in only four gr
 Only one NanoClimb trial had finished a second session. Four RC1 trials and six RC0 trials had finished at least two.
 The time of each review can change the result at this limit.
 
-![Median cycles after review and mean usage by model role](./matched.png)
+![Median cycles after review and mean usage by model role](../results/guarded10/matched.png)
 
 ## Model usage
 

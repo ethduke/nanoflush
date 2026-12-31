@@ -42,7 +42,7 @@ The total estimate was $0.24988 for all 18 trials.
 The estimate excludes 30 incomplete calls.
 We used a subscription with no extra charge.
 
-![Cycle counts and cost estimates for the three builds](./comparison.png)
+![Cycle counts and cost estimates for the three builds](../results/guarded/comparison.png)
 
 A downward step in the left graph shows a decrease in the cycle count.
 The right graph connects the medians of two different groups of trials.
@@ -61,7 +61,7 @@ The left graph stops at 1.66 US cents, the lowest total estimate for these trial
 At this point, the median was 13,901 cycles for RC1 and 82,209 for RC0.
 NanoClimb still had the initial program in each trial.
 
-![Cycle counts at equal cost estimates and mean cost per trial](./matched.png)
+![Cycle counts at equal cost estimates and mean cost per trial](../results/guarded/matched.png)
 
 ## Test conditions
 
@@ -87,7 +87,7 @@ Four comparisons and a separate test gave 14,416 cycles.
 The table uses 14,416 cycles.
 The dataset contains both values.
 
-![Results for each trial](./retention.png)
+![Results for each trial](../results/guarded/retention.png)
 
 ## Data verification
 

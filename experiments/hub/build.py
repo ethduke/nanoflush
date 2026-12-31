@@ -88,6 +88,7 @@ def build(replication=False):
     configs = "".join(f"- config_name: {t}\n" + ("  default: true\n" if t == "trials" else "")
                       + f"  data_files:\n  - split: test\n    path: data/{t}.csv\n" for t in tables)
     card = template.read_text().replace("CONFIGURATIONS\n", configs)
+    card = card.replace(f"](../results/{experiment}/", "](./")
     (out / "README.md").write_text(card)
     sums = [f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.relative_to(out)}\n"
             for p in sorted(out.rglob("*")) if p.is_file()]

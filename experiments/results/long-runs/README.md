@@ -57,3 +57,29 @@ Each array begins with its starting score, followed by retained scores in
 allocation order. Restart data has a separate array for each half.
 The tests exercise parent selection, ties, restart behavior and reported
 results. Replay skips model calls and kernel evaluation.
+
+### What the replay verifies
+
+Python 3.12 and its standard library are sufficient. No network, account,
+model, Rust build or original worker directories are needed. The first
+command prints the three fork comparisons in table order, the median gap
+and both restart rows. The second checks the tables and headline differences
+against the JSON, including the 1,670-cycle median and 39-cycle lead.
+
+The scheduler allows exactly 16 calls per arm. Each fork reads the same
+immutable parent score and session number as its siblings. A callback that
+runs real workers would need to isolate their files itself. The replay
+rejects missing sessions, invalid scores and inconsistent checkpoint starts.
+
+The score file contains no candidate programs, timings or evaluation logs.
+It cannot establish which edits produced a score, verify the historical
+time and evaluation limits, or reproduce the search. The Rust integration
+suite tests the runner's budget limits separately with local fixtures.
+
+Run the broader checks from a Git checkout with these commands. Cargo
+requires the Rust toolchain and cached dependencies for offline use.
+
+```sh
+python3 -B -m unittest discover -s experiments
+cargo test --offline --all-targets
+```

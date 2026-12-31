@@ -38,4 +38,4 @@ def check(root, expected):
 
 
 if __name__ == "__main__":
-    check(Path.cwd(), PINNED)  # PINNED is injected by prepare_guarded.py
+    check(Path.cwd(), PINNED)  # noqa: F821  # injected by prepare_guarded.py
