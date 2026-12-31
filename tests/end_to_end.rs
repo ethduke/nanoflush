@@ -2414,7 +2414,7 @@ fn kit_flag_stages_readonly_kit_in_every_leg_and_default_prompt_is_unchanged() {
             assert_eq!(seen_b["write_blocked"].as_bool(), Some(true));
         }
     }
-    assert!(!kit_block.is_empty());
+    assert_ne!(kit_block, "");
     assert_eq!(
         fs::read_to_string(kit.join("notes.md")).unwrap(),
         "Dead end: lookup tables.\n"
@@ -2846,7 +2846,7 @@ fn noisy_evaluator_fools_single_eval_greedy_but_not_the_paired_gate() {
     assert!(comment_only(&repo, ".nanoflush/best/schedule.py"));
     assert!(comment_only(&repo, "schedule.py"));
     let (events, _) = read_history(&repo);
-    assert!(events.is_empty());
+    assert_eq!(events, Vec::<Value>::new());
 
     // Arm B (paired gate): identical jitter sequence up to the gate, so the same lucky read
     // passes the single-eval screen, but six back-to-back pairs show no gain and it is refused.
@@ -3914,7 +3914,7 @@ fn rules_cmd_must_exit_zero_before_a_candidate_is_promoted() {
         read_status_json(&repo)["incumbent_score"].as_f64(),
         Some(900.0)
     );
-    assert!(read_rules_events(&repo).is_empty());
+    assert_eq!(read_rules_events(&repo), Vec::<Value>::new());
     let (_, legs) = read_history(&repo);
     assert!(legs[0].get("rules_rejected").is_none());
 
@@ -4362,7 +4362,7 @@ fn fork_rules_are_recorded_reused_on_resume_and_cannot_be_changed_by_accident() 
     assert_run_ok(&out);
     assert!(!stderr_of(&out).contains("rules ·"));
     assert!(state_of(&repo).get("fork_settings").is_none());
-    assert!(read_history(&repo).0.is_empty());
+    assert_eq!(read_history(&repo).0, Vec::<Value>::new());
     assert_eq!(read_history(&repo).1.len(), 2);
 
     drop(remove_tree_force(&root));
