@@ -1,5 +1,7 @@
 # Comparing three builds on Anthropic VLIW
 
+See [the 16-session fork and restart comparisons](results/long-runs/README.md) for the RC2 follow-up.
+
 See [Preliminary Results v0.1](https://huggingface.co/datasets/ethduke/nanoflush-vliw) for the comparison with protected tests and advisory review. The original trial IDs `before-review` and `after-review` refer to nanoflush RC0 and nanoflush RC1 respectively.
 
 The pilot tests whether nanoflush RC1 finds a faster **correct** kernel at a

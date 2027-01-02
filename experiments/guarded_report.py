@@ -106,7 +106,7 @@ def draw_matched(out, steps, rows):
     ax.legend(handles=[Line2D([], [], marker=SHAPES[n], color=COLORS[n],
                                label=NAMES[n], lw=2) for n in builds],
               loc="upper left", bbox_to_anchor=(-.03,-.16), frameon=False, ncol=3, fontsize=9)
-    bar.legend(handles=[Patch(color=c,label=l) for l,c in roles], loc="upper left",
+    bar.legend(handles=[Patch(color=color, label=label) for label, color in roles], loc="upper left",
                bbox_to_anchor=(-.18,-.16), frameon=False, ncol=3, fontsize=9)
     fig.text(.065,.045,"Fewer cycles are better. Each downward step marks an improvement after a session. Usage bars include all three sessions, even beyond the shared endpoint.",
              color="#486272", fontsize=9)

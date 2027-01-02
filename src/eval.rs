@@ -1550,6 +1550,52 @@ pub(crate) fn acquire_leg_checkpoint_lock(leg_root: &Path) -> Option<LegCheckpoi
 }
 
 #[cfg(test)]
+mod budget_tests {
+    use super::*;
+
+    fn finish_three_reads(leg: &LegEvalControl) {
+        for expected in 1..=3 {
+            let sequence = leg.admit().unwrap();
+            assert_eq!(sequence, expected);
+            leg.finish(sequence, None);
+        }
+    }
+
+    #[test]
+    fn leg_limit_rejects_extra_reads_without_charging_them() {
+        let meter = Arc::new(EvalMeter::new(None, 0));
+        let leg = LegEvalControl::new(Some(3), Arc::clone(&meter), None);
+        finish_three_reads(&leg);
+        assert_eq!(leg.stop_code(), EVAL_STOP_LEG);
+        assert_eq!(
+            leg.admit().unwrap_err(),
+            "this session's evaluation budget is used up (3 of 3); the session is ending"
+        );
+        assert_eq!(leg.worker_evals(), 3);
+        assert_eq!(meter.used(), 3);
+    }
+
+    #[test]
+    fn run_limit_rejects_the_worker_and_preserves_the_host_read() {
+        let meter = Arc::new(EvalMeter::new(Some(4), 0));
+        assert!(meter.reserve(1, 1));
+        let leg = LegEvalControl::new(None, Arc::clone(&meter), None);
+        finish_three_reads(&leg);
+        assert_eq!(leg.stop_code(), EVAL_STOP_NONE);
+        assert_eq!(
+            leg.admit().unwrap_err(),
+            "the run's evaluation budget is used up; the session is ending"
+        );
+        assert_eq!(leg.stop_code(), EVAL_STOP_RUN);
+        assert_eq!(leg.worker_evals(), 3);
+        assert_eq!(meter.used(), 3);
+        assert!(!meter.take_free(1));
+        meter.take_reserved(1);
+        assert_eq!(meter.used(), 4);
+    }
+}
+
+#[cfg(test)]
 mod recovery_tests {
     use super::*;
 

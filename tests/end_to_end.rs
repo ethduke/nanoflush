@@ -2414,7 +2414,7 @@ fn kit_flag_stages_readonly_kit_in_every_leg_and_default_prompt_is_unchanged() {
             assert_eq!(seen_b["write_blocked"].as_bool(), Some(true));
         }
     }
-    assert!(!kit_block.is_empty());
+    assert_ne!(kit_block, "");
     assert_eq!(
         fs::read_to_string(kit.join("notes.md")).unwrap(),
         "Dead end: lookup tables.\n"
@@ -2846,7 +2846,7 @@ fn noisy_evaluator_fools_single_eval_greedy_but_not_the_paired_gate() {
     assert!(comment_only(&repo, ".nanoflush/best/schedule.py"));
     assert!(comment_only(&repo, "schedule.py"));
     let (events, _) = read_history(&repo);
-    assert!(events.is_empty());
+    assert_eq!(events, Vec::<Value>::new());
 
     // Arm B (paired gate): identical jitter sequence up to the gate, so the same lucky read
     // passes the single-eval screen, but six back-to-back pairs show no gain and it is refused.
@@ -3007,6 +3007,17 @@ fn read_json_lines(path: &Path) -> Vec<Value> {
 
 const SAMPLE_EVAL: &str = "PYTHONPATH=. python3 tests/verify.py";
 
+// The runner can stop the worker before it logs the last response. The host
+// records each successful evaluation before replying to the worker.
+fn assert_greedy_worker_scores(repo: &Path) {
+    let events = read_json_lines(&repo.join(".nanoflush/eval_events.jsonl"));
+    let scores: Vec<_> = events
+        .iter()
+        .map(|event| event["score"].as_f64().unwrap())
+        .collect();
+    assert_eq!(scores, [950.0, 900.0, 850.0]);
+}
+
 #[test]
 fn fixed_leg_budgets_end_legs_on_evals_or_minutes_and_resume_early_wrap_ups() {
     let root = make_temp_dir("leg-budget");
@@ -3068,7 +3079,7 @@ fn fixed_leg_budgets_end_legs_on_evals_or_minutes_and_resume_early_wrap_ups() {
 
     // Arm C (--evals-per-leg 3, a worker that would evaluate eight times in one turn): exactly
     // three evaluations run; anything after that is refused and the worker is stopped.
-    let (repo, dump, out) = run_budget_arm(
+    let (repo, _, out) = run_budget_arm(
         &root.join("evals-greedy"),
         "greedy",
         SAMPLE_EVAL,
@@ -3080,24 +3091,7 @@ fn fixed_leg_budgets_end_legs_on_evals_or_minutes_and_resume_early_wrap_ups() {
     assert_eq!(legs[0]["turns"].as_u64(), Some(1));
     assert_eq!(legs[0]["worker_evals"].as_u64(), Some(3));
     assert_eq!(legs[0]["leg_best_score"].as_f64(), Some(850.0));
-    let attempts = read_json_lines(&dump.join("evals.log"));
-    assert!(attempts.len() >= 3 && attempts.len() < 8, "{attempts:?}");
-    for (idx, attempt) in attempts.iter().enumerate() {
-        if idx < 3 {
-            assert_eq!(attempt["rc"].as_i64(), Some(0), "{attempt}");
-        } else {
-            assert_ne!(attempt["rc"].as_i64(), Some(0), "{attempt}");
-            assert!(
-                attempt["stderr"]
-                    .as_str()
-                    .unwrap()
-                    .contains("evaluation budget is used up (3 of 3)"),
-                "{attempt}"
-            );
-        }
-    }
-    let pool_evals = read_json_lines(&repo.join(".nanoflush/eval_events.jsonl"));
-    assert_eq!(pool_evals.len(), 3);
+    assert_greedy_worker_scores(&repo);
 
     // Arm D (--leg-minutes): a worker that goes idle is stopped at the time budget and its
     // evaluated candidate is still harvested.
@@ -3198,7 +3192,7 @@ fn eval_budget_caps_all_evaluations_of_a_run_and_reserves_host_reads() {
 
     // --eval-budget 4, a worker that wants eight evaluations: it gets three, because the
     // fourth is held back for verifying its result; the leg then ends and is still promoted.
-    let (repo, dump, out) = run_budget_arm(
+    let (repo, _, out) = run_budget_arm(
         &root.join("greedy"),
         "greedy",
         SAMPLE_EVAL,
@@ -3214,15 +3208,7 @@ fn eval_budget_caps_all_evaluations_of_a_run_and_reserves_host_reads() {
     let status = read_status_json(&repo);
     assert_eq!(status["evals_used"].as_u64(), Some(4));
     assert_eq!(status["incumbent_score"].as_f64(), Some(850.0));
-    let attempts = read_json_lines(&dump.join("evals.log"));
-    assert!(attempts.len() > 3, "{attempts:?}");
-    assert!(
-        attempts[3]["stderr"]
-            .as_str()
-            .unwrap()
-            .contains("run's evaluation budget is used up"),
-        "{attempts:?}"
-    );
+    assert_greedy_worker_scores(&repo);
 
     // With the paired gate a leg reserves 1 + 2K host reads. Budget 9, K = 2: the first leg
     // uses 6 (1 worker, 1 verification, 4 gate reads); a second leg would need 5 reserved plus
@@ -3914,7 +3900,7 @@ fn rules_cmd_must_exit_zero_before_a_candidate_is_promoted() {
         read_status_json(&repo)["incumbent_score"].as_f64(),
         Some(900.0)
     );
-    assert!(read_rules_events(&repo).is_empty());
+    assert_eq!(read_rules_events(&repo), Vec::<Value>::new());
     let (_, legs) = read_history(&repo);
     assert!(legs[0].get("rules_rejected").is_none());
 
@@ -4362,7 +4348,7 @@ fn fork_rules_are_recorded_reused_on_resume_and_cannot_be_changed_by_accident() 
     assert_run_ok(&out);
     assert!(!stderr_of(&out).contains("rules ·"));
     assert!(state_of(&repo).get("fork_settings").is_none());
-    assert!(read_history(&repo).0.is_empty());
+    assert_eq!(read_history(&repo).0, Vec::<Value>::new());
     assert_eq!(read_history(&repo).1.len(), 2);
 
     drop(remove_tree_force(&root));

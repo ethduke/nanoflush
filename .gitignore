@@ -3,3 +3,7 @@
 .nanoclimb/
 .DS_Store
 /experiments/out/
+__pycache__/
+*.py[cod]
+/output/
+.ruff_cache/
